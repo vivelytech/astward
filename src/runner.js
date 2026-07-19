@@ -56,9 +56,10 @@ export function startBg(root = process.cwd()) {
   const out = openSync(logPath, "a");
   const err = openSync(logPath, "a");
 
-  const spawnDetached = (args) => {
+  const spawnDetached = (args, extraEnv = {}) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd: root, detached: true, stdio: ["ignore", out, err],
+      env: { ...process.env, ...extraEnv },
     });
     child.unref();
     return child.pid;
@@ -68,7 +69,13 @@ export function startBg(root = process.cwd()) {
   // correct on the very first run — the dashboard child just reads it back.
   const freshCfg = ensureDashboardToken(root);
 
-  const watchPid = spawnDetached(["watch"]);
+  // ASTWARD_INTERNAL_CHILD tells the spawned `watch` process it was launched
+  // by us, not by a user typing `astward watch` — it skips the "already
+  // running" guard, which would otherwise always trip: we write daemon.json
+  // (recording this child's own PID as alive) below, and the child's Node
+  // startup is reliably slower than that synchronous write, so without this
+  // marker it always sees itself as a conflicting second instance and exits.
+  const watchPid = spawnDetached(["watch"], { ASTWARD_INTERNAL_CHILD: "1" });
   const dashPid = spawnDetached(["dashboard", String(port)]);
 
   writeFileSync(daemonFile(root), JSON.stringify({ pids: [watchPid, dashPid], port, started: new Date().toISOString() }, null, 2));

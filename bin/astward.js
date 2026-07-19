@@ -569,7 +569,10 @@ switch (cmd) {
       console.log("  Watcher is disabled. Enable it: astward enable watch");
       process.exit(0);
     }
-    if (isBgAlive(root)) {
+    // Skip the conflict guard when we ARE the background instance's own watch
+    // child (spawned by `startBg`) — otherwise it always self-conflicts with
+    // the daemon.json entry that startBg just wrote for this same process.
+    if (!process.env.ASTWARD_INTERNAL_CHILD && isBgAlive(root)) {
       console.log("  Astward is already running in the background (astward status). Stop it first with: astward stop");
       process.exit(1);
     }
