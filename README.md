@@ -175,7 +175,7 @@ Policy lives in `.astwardrc.json`:
   "guard": {
     "mode": "block",
     "blockPaths": ["~/.ssh", "~/.aws", "**/.env"],
-    "blockTools": ["delete_*", "drop_*", "exec"],
+    "blockTools": ["delete_", "drop_", "exec"],
     "redactSecrets": true,
     "scanInjection": true
   }
@@ -364,17 +364,24 @@ Example fixture (`fixtures/company-keys.txt`):
 
 ```
 # expect: company-api-key
-api_key = "COMPANY-KEY-abcdefghijklmnopqrst"
+company_key = "COMPANY-KEY-abcdefghijklmnopqrst"
 
 # expect: aws-access-key
 AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
-# no expect — UUIDs should not fire (low confidence, below minConfidence)
-user_id = "550e8400-e29b-41d4-a716-446655440000"
-
 # no expect — clearly safe
 const greeting = "hello world"
+
+# no expect — plain number, not a secret shape
+const port = 8080
 ```
+
+> Note: `test-rules` ignores `allow` and forces `minConfidence: 0` (see below),
+> so even very low-confidence built-ins (like the UUID-shaped `heroku-key`
+> rule) will fire here even though they'd be silenced in a normal `astward
+> scan`. Keep fixture lines unambiguous — e.g. don't reuse a variable name
+> like `api_key` for a custom-rule test, since it will also match the
+> built-in `generic-secret-assignment` rule and fire twice.
 
 ### Run it
 
@@ -390,9 +397,9 @@ Output:
 
   fixtures/company-keys.txt
     ✓  line 2  expected: company-api-key  fired: company-api-key
-    ✓  line 5  expected: aws-access-key   fired: aws-access-key
-    ✓  line 8  expected: (no findings)    fired: —
-    ✓  line 11 expected: (no findings)    fired: —
+    ✓  line 5  expected: aws-access-key  fired: aws-access-key
+    ✓  line 8  expected: (no findings)  fired: —
+    ✓  line 11  expected: (no findings)  fired: —
 
   ✓ 4/4 expectations passed
 ```
@@ -550,13 +557,13 @@ npm uninstall -g @vivelytech/astward       # removes the command
 Astward is intentionally focused. The roadmap is short on purpose — better
 to ship two things that work than six that half-work.
 
-### v0.2 — VS Code extension
+### v1.3 — VS Code extension
 
 Surface findings inline as you type, like ESLint. Calls the existing
 `astward hook <file>` command on every save, shows squiggles in the editor.
 No new scanner logic — just a UI shell around what's already there.
 
-### v0.3 — Language Server Protocol
+### v1.4 — Language Server Protocol
 
 Provide real-time diagnostics to any editor that speaks LSP (Neovim, JetBrains,
 Zed, Emacs, Sublime). Same engine as the VS Code extension, different transport.
@@ -577,39 +584,6 @@ These were on the original roadmap but cut for focus:
   dedicated secrets manager, not a sidecar CLI.
 
 ---
-
-## MCP Guard — the firewall for AI tool-use
-
-AI agents increasingly act through **MCP servers** (filesystem, GitHub, database, etc.). Every tool call — `read_file`, `run_sql`, `delete_*`, `send_email` — currently runs unguarded. Astward Guard is a local security checkpoint that sits in front of your MCP servers and inspects every call.
-
-```bash
-astward guard          # auto-discovers your MCP servers, asks, then protects them
-astward guard --list   # just show what was found
-astward unguard        # restore everything to original
-```
-
-Guard reads the same config files your agents use (Claude Desktop, Claude Code, Cursor, Windsurf, Codex), so it finds your MCP servers automatically — no manual setup. For each one it:
-
-- **Redacts secrets** in outbound tool-call arguments before the tool sees them (using the same scan engine as `astward scan`).
-- **Blocks dangerous calls** by policy — access to `~/.ssh`, `~/.aws`, `.env`, or destructive tools like `delete_*` / `drop_*`.
-- **Scans tool responses** for prompt-injection before they re-enter the model's context.
-- **Logs every call** locally and shows it in the dashboard's MCP Activity tab.
-
-It's fully reversible — original configs are backed up and `astward unguard` restores them exactly. Everything runs on localhost; nothing leaves your machine.
-
-Policy lives in `.astwardrc.json`:
-
-```json
-{
-  "guard": {
-    "mode": "block",
-    "blockPaths": ["~/.ssh", "~/.aws", "**/.env"],
-    "blockTools": ["delete_*", "drop_*", "exec"],
-    "redactSecrets": true,
-    "scanInjection": true
-  }
-}
-```
 
 ## Honest scope
 
