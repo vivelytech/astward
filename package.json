@@ -1,0 +1,59 @@
+{
+  "name": "@vivelytech/astward",
+  "version": "1.2.0",
+  "description": "The local security sidecar that watches what your AI agent reads and writes. Catches leaked secrets, vulnerable dependencies, and risky code before they ship. Fully local. No cloud. No accounts.",
+  "type": "module",
+  "bin": {
+    "astward": "./bin/astward.js"
+  },
+  "scripts": {
+    "start": "node bin/astward.js",
+    "postinstall": "node scripts/postinstall.js",
+    "test": "node --test test/*.test.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "scripts",
+    "assets",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "security",
+    "ai",
+    "ai-coding",
+    "vibe-coding",
+    "guardrails",
+    "secrets",
+    "secret-scanning",
+    "sast",
+    "git-hooks",
+    "claude-code",
+    "cursor",
+    "copilot",
+    "developer-tools",
+    "local-first"
+  ],
+  "author": {
+    "name": "Vively Technology Solutions Private Limited",
+    "email": "business@vivelytech.com",
+    "url": "https://vivelytech.com"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/vivelytech/astward#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vivelytech/astward.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vivelytech/astward/issues",
+    "email": "business@vivelytech.com"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

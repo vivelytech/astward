@@ -1,0 +1,8 @@
+node_modules/
+.astward/
+.astwardrc.json
+ASTWARD-SECRETS.md
+.env
+*.log
+*.sarif
+*.local.*

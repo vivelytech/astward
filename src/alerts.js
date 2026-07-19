@@ -1,0 +1,56 @@
+// src/alerts.js
+// Fires a webhook (Slack, Discord, or any generic JSON endpoint) when Astward
+// blocks or flags something. Free: Slack/Discord incoming webhooks cost nothing.
+// Configure in .astwardrc.json:
+//   "alerts": { "enabled": true, "webhook": "https://hooks.slack.com/...", "on": ["block"] }
+
+import { request as httpsRequest } from "node:https";
+import { URL } from "node:url";
+
+// Decide if an event should alert, based on config.alerts.on (["block"] | ["block","warn"])
+export function shouldAlert(config, action) {
+  const a = config.alerts;
+  if (!a || !a.enabled || !a.webhook) return false;
+  const on = a.on || ["block"];
+  return on.includes(action);
+}
+
+// Format a Slack-friendly message. Slack & Discord both accept { text }.
+function formatPayload(webhook, summary, details) {
+  const text = `:rotating_light: *Astward* ${summary}\n${details}`;
+  // Slack uses "text"; Discord uses "content". Send both keys — each ignores the other.
+  return JSON.stringify({ text, content: text });
+}
+
+export function sendAlert(config, { summary, details }) {
+  const a = config.alerts;
+  if (!a || !a.webhook) return;
+  let url;
+  try { url = new URL(a.webhook); } catch { return; }
+  const body = formatPayload(a.webhook, summary, details);
+  const req = httpsRequest(
+    {
+      hostname: url.hostname,
+      path: url.pathname + url.search,
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+    },
+    () => {} // fire-and-forget; we don't block the dev's workflow on alert delivery
+  );
+  req.on("error", () => {}); // never crash the tool because an alert failed
+  req.write(body);
+  req.end();
+}
+
+// Convenience: given a finished report, alert if any blocked findings exist.
+export function alertOnReport(config, report, context = "scan") {
+  if (!report || !report.findings) return;
+  const blocked = report.findings.filter((f) => f.action === "block");
+  if (blocked.length && shouldAlert(config, "block")) {
+    const lines = blocked.slice(0, 8).map((f) => `• ${f.file || "-"}:${f.line || "-"} — ${f.description}`).join("\n");
+    sendAlert(config, {
+      summary: `blocked ${blocked.length} issue(s) during ${context}`,
+      details: lines + (blocked.length > 8 ? `\n…and ${blocked.length - 8} more` : ""),
+    });
+  }
+}
