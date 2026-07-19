@@ -579,15 +579,15 @@ shells around what's already there.
 
 These were on the original roadmap but cut for focus:
 
-- ~~MITM TLS interception~~ — invasive, breaks cert-pinned agents, and the
+- MITM TLS interception — invasive, breaks cert-pinned agents, and the
   file-watcher + quarantine approach addresses the root cause better.
-- ~~Team mode~~ — until there's a clear demand signal, teams can share a
+- Team mode — until there's a clear demand signal, teams can share a
   `.astwardrc.json` checked into git and a per-repo SARIF upload.
-- ~~ML false-positive reduction~~ — the new confidence scoring + allow-list +
+- ML false-positive reduction — the new confidence scoring + allow-list +
   ruleOverrides system should reduce noise by 80% without ML. Revisit if it
   doesn't.
-- ~~Agent sandboxing~~ — useful but a separate product, not a feature.
-- ~~Automatic secret rotation~~ — high-risk automation that belongs in a
+- Agent sandboxing — useful but a separate product, not a feature.
+- Automatic secret rotation — high-risk automation that belongs in a
   dedicated secrets manager, not a sidecar CLI.
 
 ---
