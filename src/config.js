@@ -71,7 +71,7 @@ export const DEFAULT_CONFIG = {
     enabled: false,
     port: 8788,
     upstream: "https://api.anthropic.com",
-    mode: "warn", // off | warn | block | redact
+    mode: "redact", // off | warn | block | redact — shield/proxy are opt-in, so default to actually protecting, not just warning
   },
 
   alerts: {

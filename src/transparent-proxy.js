@@ -105,7 +105,7 @@ function isLLMHost(hostname) {
 export function startTransparentProxy(root = process.cwd(), opts = {}) {
   const config = loadConfig(root);
   const port = opts.port || config.proxy?.port || 8788;
-  const mode = config.proxy?.mode || "redact"; // default to redact for transparent mode
+  const mode = config.proxy?.mode || "redact"; // DEFAULT_CONFIG.proxy.mode is "redact"; this fallback only matters if config.proxy is missing entirely
   const customRules = config.customRules || [];
 
   function inspectOutbound(t) {
