@@ -557,16 +557,23 @@ npm uninstall -g @vivelytech/astward       # removes the command
 Astward is intentionally focused. The roadmap is short on purpose — better
 to ship two things that work than six that half-work.
 
-### v1.3 — VS Code extension
+### v2.0 — Runtime Guard
 
-Surface findings inline as you type, like ESLint. Calls the existing
-`astward hook <file>` command on every save, shows squiggles in the editor.
-No new scanner logic — just a UI shell around what's already there.
+MCP Guard graduates from inspect-and-warn to enforce: allow/ask/deny policies
+per tool call, agent pre-tool-use hooks, and a local audit log. The detection
+layer becomes an enforcement layer — still local, still free.
 
-### v1.4 — Language Server Protocol
+### v2.1 — Cloudflare security pack
 
-Provide real-time diagnostics to any editor that speaks LSP (Neovim, JetBrains,
-Zed, Emacs, Sublime). Same engine as the VS Code extension, different transport.
+Wrangler misconfig scanning, Shadow MCP detection, and a GitHub Action on the
+Marketplace.
+
+### Later — VS Code extension / LSP
+
+Inline findings as you type (VS Code) and real-time diagnostics for any
+LSP-speaking editor (Neovim, JetBrains, Zed, Emacs, Sublime), both built on
+the existing `astward hook <file>` command — no new scanner logic, just UI
+shells around what's already there.
 
 ### Explicitly NOT on the roadmap (yet)
 
