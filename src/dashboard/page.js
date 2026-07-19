@@ -83,7 +83,7 @@ export const PAGE = String.raw`<!doctype html><html lang="en"><head><meta charse
   <div class="logo">🛡️</div>
   <div><h1>Astward</h1><div class="sub">security dashboard · live</div></div>
   <div class="right"><div class="pulse"><span class="dot"></span> LIVE</div>
-  <a href="/api/report" style="background:rgba(255,255,255,.2);color:#fff;text-decoration:none;padding:8px 15px;border-radius:9px;font-weight:700;font-size:12px">⬇ Report</a></div>
+  <a href="/api/report" id="reportLink" style="background:rgba(255,255,255,.2);color:#fff;text-decoration:none;padding:8px 15px;border-radius:9px;font-weight:700;font-size:12px">⬇ Report</a></div>
 </header>
 <div class="wrap">
   <div class="toolbar">
@@ -237,5 +237,6 @@ function renderMcp(){
 }
 function renderAll(){renderStats();renderTrend();renderSeverity();renderTopRules();renderTopFiles();renderLive();renderScans();renderProxy();renderMcp();}
 async function load(){try{const r=await fetch('/api/data'+location.search);DATA=await r.json();}catch(e){}renderAll();}
+document.getElementById('reportLink').href='/api/report'+location.search;
 load();setInterval(load,4000);
 </script></body></html>`;
