@@ -1026,7 +1026,7 @@ switch (cmd) {
     try { if (hasHook) unlinkSync(hookPath); } catch {}
 
     console.log(c.green("  ✓ Astward removed from this project."));
-    console.log(c.dim("  To remove the global command too:  npm uninstall -g astward\n"));
+    console.log(c.dim("  To remove the global command too:  npm uninstall -g @vivelytech/astward\n"));
     break;
   }
 
@@ -1086,7 +1086,7 @@ switch (cmd) {
     ${c.bold("hook")} <files...>     scan specific files only (used by editors / git hooks)
     ${c.bold("alias")} <name>        make a short alias, e.g. ${c.dim("astward alias aw")} → use ${c.dim("aw")} instead
     ${c.bold("uninstall")}           remove Astward from THIS project (deletes config + .astward/)
-                         does NOT uninstall the global command — for that: npm uninstall -g astward
+                         does NOT uninstall the global command — for that: npm uninstall -g @vivelytech/astward
 
   ${c.dim("Astward is built by Vively Technology Solutions — https://vivelytech.com")}
 `);
