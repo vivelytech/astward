@@ -50,4 +50,20 @@ describe("quarantineSecrets", () => {
     assert.ok(q.skipped.some(s => s.severity === "critical"));
     rmSync(root, { recursive: true, force: true });
   });
+
+  it("never mismatches opening/closing quotes or corrupts concatenated expressions", () => {
+    const root = freshRoot();
+    const mixed = 'const content = \'const API_KEY = "sk-test1234567890abcdefghijklmnop"\';\n';
+    const f1 = findingsFor(root, "mixed.js", mixed);
+    const q1 = quarantineSecrets(root, f1, { apply: false });
+    assert.equal(q1.changes.length, 1);
+    assert.equal(q1.changes[0].after, "const content = process.env.CONTENT;");
+
+    const concat = 'const url = "https://x.test?k=" + "AKIAIOSFODNN7EXAMPLE";\n';
+    const f2 = findingsFor(root, "concat.js", concat);
+    const q2 = quarantineSecrets(root, f2, { apply: false });
+    assert.equal(q2.changes.length, 0);
+    assert.ok(q2.skipped.length >= 1);
+    rmSync(root, { recursive: true, force: true });
+  });
 });

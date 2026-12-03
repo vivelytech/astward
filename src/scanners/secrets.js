@@ -48,6 +48,30 @@ const PATTERNS = [
 // Default minimum confidence to be reported. Tune via config.scanners.minConfidence.
 const DEFAULT_MIN_CONFIDENCE = 0.3;
 
+const PLACEHOLDER_RE = /(?:changeme|placeholder|replace[_-]?me|your[_-]?(?:api[_-]?)?(?:key|token|secret|password)|dummy|sample|fake|example[_-]?(?:key|token|secret)|^\$\{.+\}$|^<[^>]+>$|^([a-z0-9])\1{7,}$|^12345678)/i;
+const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|fixtures)\/|\.(?:test|spec)\.[^./]+$/i;
+
+export function shannonEntropy(str) {
+  if (!str || !str.length) return 0;
+  const counts = Object.create(null);
+  for (const ch of str) counts[ch] = (counts[ch] || 0) + 1;
+  let ent = 0;
+  for (const k of Object.keys(counts)) {
+    const p = counts[k] / str.length;
+    ent -= p * Math.log2(p);
+  }
+  return ent;
+}
+
+function isPlaceholderValue(matched) {
+  // Extract the RHS value inside quotes if assignment-like
+  const rhs = matched.match(/[=:]\s*['"]?([^'"]+)['"]?$/);
+  const val = (rhs ? rhs[1] : matched).trim();
+  return PLACEHOLDER_RE.test(val);
+}
+
+const HIGH_ENTROPY_ASSIGN_RE = /\b[A-Za-z_][A-Za-z0-9_]{2,}\s*[=:]\s*['"]([A-Za-z0-9+/=_-]{24,})['"]/;
+
 // Extract the actual matched secret value from a line, for allow-list comparison.
 // Falls back to the full line if extraction fails.
 function extractMatch(line, re) {
@@ -74,9 +98,22 @@ function isAllowed(value, allowList) {
   return false;
 }
 
+// Check whether a line has at least one match that is NOT allow-listed.
+function hasUnallowedMatch(line, re, allowList) {
+  const gRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+  let matchedAny = false;
+  let m;
+  while ((m = gRe.exec(line)) !== null) {
+    matchedAny = true;
+    if (!isAllowed(m[0], allowList)) return true;
+    if (m[0].length === 0) gRe.lastIndex++;
+  }
+  return false;
+}
+
 // Apply per-rule overrides from config.ruleOverrides[ruleName].
 // Returns null if the rule is disabled, otherwise the (possibly mutated) pattern.
-function applyOverride(p, overrides) {
+export function applyOverride(p, overrides) {
   if (!overrides) return p;
   const ov = overrides[p.rule];
   if (!ov) return p;
@@ -107,15 +144,18 @@ export function scanText(content, filename = "<input>", customRules = [], opts =
     lines.forEach((line, i) => {
       // Inline suppression: astward:ignore or astward:ignore <rule>
       if (/\bastward:ignore\b/.test(line)) {
-        const m = line.match(/\bastward:ignore\s+(\S+)/);
+        const m = line.match(/\bastward:ignore\s+([a-z0-9][a-z0-9_-]*)/i);
         if (!m || m[1] === effective.rule) return; // suppressed
       }
       if (!effective.re.test(line)) return;
+      if (!hasUnallowedMatch(line, effective.re, allowList)) return;
 
       const matched = extractMatch(line, effective.re);
-      if (isAllowed(matched, allowList)) return;
-
-      const confidence = effective.confidence ?? 0.7;
+      let confidence = effective.confidence ?? 0.7;
+      if (effective.rule === "generic-secret-assignment") {
+        if (isPlaceholderValue(matched)) confidence = Math.min(confidence, 0.15);
+        else if (TEST_FILE_RE.test(filename)) confidence = Math.min(confidence, 0.25);
+      }
       if (confidence < minConfidence) return;
 
       findings.push({
@@ -129,6 +169,50 @@ export function scanText(content, filename = "<input>", customRules = [], opts =
         severity: effective.severity || "high",
         confidence,
         fix: effective.fix || null,
+      });
+    });
+  }
+
+  // ── High-entropy credential assignment (catches proprietary keys) ────────
+  const entropyRule = applyOverride(
+    {
+      rule: "high-entropy-secret",
+      desc: "High-entropy string assigned to variable (possible secret)",
+      severity: "medium",
+      confidence: 0.65,
+      fix: "If this is a credential or signing secret, move it to an environment variable",
+    },
+    ruleOverrides
+  );
+  if (entropyRule) {
+    lines.forEach((line, i) => {
+      if (/\bastward:ignore\b/.test(line)) {
+        const m = line.match(/\bastward:ignore\s+([a-z0-9][a-z0-9_-]*)/i);
+        if (!m || m[1] === entropyRule.rule) return;
+      }
+      const m = line.match(HIGH_ENTROPY_ASSIGN_RE);
+      if (!m) return;
+      const val = m[1];
+      // Skip paths/URLs/UUIDs/repeated chars and lines already caught by a higher-confidence rule
+      if (val.includes("/") && !val.includes("+") && !val.includes("=")) return;
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(val)) return;
+      if (isAllowed(val, allowList) || isPlaceholderValue(val)) return;
+      if (shannonEntropy(val) < 3.8) return;
+      if (findings.some((f) => f.line === i + 1 && f.confidence >= 0.7)) return;
+
+      const confidence = TEST_FILE_RE.test(filename) ? Math.min(entropyRule.confidence, 0.25) : entropyRule.confidence;
+      if (confidence < minConfidence) return;
+
+      findings.push({
+        scanner: "secrets",
+        rule: entropyRule.rule,
+        description: entropyRule.desc,
+        file: filename,
+        line: i + 1,
+        snippet: redact(line.trim()),
+        severity: entropyRule.severity,
+        confidence,
+        fix: entropyRule.fix,
       });
     });
   }
@@ -153,13 +237,11 @@ export function scanText(content, filename = "<input>", customRules = [], opts =
 
     lines.forEach((line, i) => {
       if (/\bastward:ignore\b/.test(line)) {
-        const m = line.match(/\bastward:ignore\s+(\S+)/);
+        const m = line.match(/\bastward:ignore\s+([a-z0-9][a-z0-9_-]*)/i);
         if (!m || m[1] === effective.rule) return;
       }
       if (!re.test(line)) return;
-
-      const matched = extractMatch(line, re);
-      if (isAllowed(matched, allowList)) return;
+      if (!hasUnallowedMatch(line, re, allowList)) return;
 
       const confidence = effective.confidence ?? 0.8;
       if (confidence < minConfidence) return;

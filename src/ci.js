@@ -94,12 +94,29 @@ function scanCmd(strict) {
   return strict ? "astward scan --strict --ci" : "astward scan --ci";
 }
 
+function sanitizeLine(s) {
+  return String(s || "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function safeImage(imageName) {
+  const clean = sanitizeLine(imageName);
+  return clean && /^[A-Za-z0-9._:/-]+$/.test(clean) ? clean : "myapp";
+}
+
+function safeDeploy(deployCommand) {
+  return sanitizeLine(deployCommand) || 'echo "Add your deploy command here"';
+}
+
+function jenkinsSingleQuote(s) {
+  return s.replace(/'/g, "'\\''");
+}
+
 // ── GitHub Actions ─────────────────────────────────────────────────────────
 
 function buildGitHub({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = safeDeploy(deployCommand);
 
   const lines = [
     "name: Astward Security Scan",
@@ -194,8 +211,8 @@ function buildGitHub({ strict = false, cdMode = false, deployCommand = "", useDo
 
 function buildGitLab({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = safeDeploy(deployCommand);
 
   const lines = [
     "image: node:20",
@@ -254,8 +271,8 @@ function buildGitLab({ strict = false, cdMode = false, deployCommand = "", useDo
 
 function buildCircle({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = safeDeploy(deployCommand);
 
   const lines = [
     "version: 2.1",
@@ -297,9 +314,7 @@ function buildCircle({ strict = false, cdMode = false, deployCommand = "", useDo
         `          command: docker build -t ${img}:\${CIRCLE_SHA1} .`,
         "      - run:",
         "          name: Scan container image for CVEs",
-        "          command: |",
-        "            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin",
-        `            trivy image --exit-code 1 --severity HIGH,CRITICAL ${img}:\${CIRCLE_SHA1}`,
+        `          command: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --exit-code 1 --severity HIGH,CRITICAL ${img}:\${CIRCLE_SHA1}`,
       );
     }
 
@@ -335,8 +350,8 @@ function buildCircle({ strict = false, cdMode = false, deployCommand = "", useDo
 
 function buildAzure({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = safeDeploy(deployCommand);
 
   const lines = [
     "trigger:",
@@ -391,9 +406,7 @@ function buildAzure({ strict = false, cdMode = false, deployCommand = "", useDoc
       lines.push(
         `                - script: docker build -t ${img}:$(Build.BuildId) .`,
         "                  displayName: Build Docker image",
-        "                - script: |",
-        "                    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin",
-        `                    trivy image --exit-code 1 --severity HIGH,CRITICAL ${img}:$(Build.BuildId)`,
+        `                - script: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --exit-code 1 --severity HIGH,CRITICAL ${img}:$(Build.BuildId)`,
         "                  displayName: Scan container image for CVEs",
       );
     }
@@ -418,8 +431,8 @@ function buildAzure({ strict = false, cdMode = false, deployCommand = "", useDoc
 
 function buildBitbucket({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = safeDeploy(deployCommand);
 
   const lines = [
     "image: node:20",
@@ -471,8 +484,8 @@ function buildBitbucket({ strict = false, cdMode = false, deployCommand = "", us
 
 function buildJenkins({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = jenkinsSingleQuote(safeDeploy(deployCommand));
 
   const lines = [
     "pipeline {",
@@ -506,10 +519,7 @@ function buildJenkins({ strict = false, cdMode = false, deployCommand = "", useD
     if (useDocker) {
       lines.push(
         `        sh 'docker build -t ${img}:\${GIT_COMMIT} .'`,
-        "        sh '''",
-        "          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin",
-        `          trivy image --exit-code 1 --severity HIGH,CRITICAL ${img}:\${GIT_COMMIT}`,
-        "        '''",
+        `        sh 'docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --exit-code 1 --severity HIGH,CRITICAL ${img}:\${GIT_COMMIT}'`,
       );
     }
 
@@ -531,8 +541,8 @@ function buildJenkins({ strict = false, cdMode = false, deployCommand = "", useD
 
 function buildGeneric({ strict = false, cdMode = false, deployCommand = "", useDocker = false, imageName = "" } = {}) {
   const cmd = scanCmd(strict);
-  const img = imageName || "myapp";
-  const deploy = deployCommand || 'echo "Add your deploy command here"';
+  const img = safeImage(imageName);
+  const deploy = safeDeploy(deployCommand);
 
   const lines = [
     "#!/bin/sh",
@@ -556,8 +566,7 @@ function buildGeneric({ strict = false, cdMode = false, deployCommand = "", useD
         "",
         "# Build and scan the container image before deploying",
         `docker build -t ${img}:$(git rev-parse --short HEAD) .`,
-        "curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin",
-        `trivy image --exit-code 1 --severity HIGH,CRITICAL ${img}:$(git rev-parse --short HEAD)`,
+        `docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image --exit-code 1 --severity HIGH,CRITICAL ${img}:$(git rev-parse --short HEAD)`,
       );
     }
 

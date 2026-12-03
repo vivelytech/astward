@@ -5,7 +5,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, isAbsolute } from "node:path";
 
 function has(cmd) {
   try {
@@ -16,41 +16,45 @@ function has(cmd) {
   }
 }
 
+function normalizeSeverity(sev) {
+  const s = String(sev || "medium").toLowerCase();
+  if (s === "critical") return "critical";
+  if (s === "high" || s === "error") return "high";
+  if (s === "medium" || s === "moderate" || s === "warning" || s === "warn") return "medium";
+  if (s === "low" || s === "info" || s === "note") return "low";
+  return "medium";
+}
+
+function runCommandStdout(cmd, args, cwd, maxBuffer = 32 * 1024 * 1024) {
+  try {
+    return execFileSync(cmd, args, { cwd, encoding: "utf8", maxBuffer, stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e) {
+    return e.stdout || "";
+  }
+}
+
 // SAST via semgrep (multi-language). Returns normalized findings or [] if unavailable.
 export function runSemgrep(root) {
   if (!has("semgrep")) return { available: false, findings: [] };
+  const out = runCommandStdout(
+    "semgrep",
+    ["--config", "auto", "--json", "--quiet", "--exclude", ".venv", "--exclude", "venv", "--exclude", "env", "--exclude", "node_modules", "--exclude", "site-packages", "--exclude", "dist", "--exclude", "build", root],
+    root,
+    64 * 1024 * 1024
+  );
   try {
-    const out = execFileSync(
-      "semgrep",
-      ["--config", "auto", "--json", "--quiet", "--exclude", ".venv", "--exclude", "venv", "--exclude", "env", "--exclude", "node_modules", "--exclude", "site-packages", "--exclude", "dist", "--exclude", "build", root],
-      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
-    );
-    const data = JSON.parse(out);
+    const data = JSON.parse(out || "{}");
     const findings = (data.results || []).map((r) => ({
       scanner: "code",
       rule: r.check_id,
       description: r.extra?.message || r.check_id,
-      file: r.path,
+      file: r.path && isAbsolute(r.path) ? relative(root, r.path) : (r.path || ""),
       line: r.start?.line ?? 0,
-      severity: (r.extra?.severity || "warning").toLowerCase(),
+      severity: normalizeSeverity(r.extra?.severity || "warning"),
     }));
     return { available: true, findings };
   } catch (e) {
-    // semgrep exits non-zero when it finds things; still try to parse stdout
-    try {
-      const data = JSON.parse(e.stdout || "{}");
-      const findings = (data.results || []).map((r) => ({
-        scanner: "code",
-        rule: r.check_id,
-        description: r.extra?.message || r.check_id,
-        file: r.path,
-        line: r.start?.line ?? 0,
-        severity: (r.extra?.severity || "warning").toLowerCase(),
-      }));
-      return { available: true, findings };
-    } catch {
-      return { available: true, findings: [], error: e.message };
-    }
+    return { available: true, findings: [], error: e.message };
   }
 }
 
@@ -59,11 +63,11 @@ export function runSemgrep(root) {
 // Every adapter skips gracefully if the tool is not installed — never crashes.
 export function runDependencyAudit(root) {
   const findings = [];
-  // Node
+  // Node (npm / pnpm / yarn)
   if (has("npm") && existsSync(join(root, "package-lock.json"))) {
+    const out = runCommandStdout("npm", ["audit", "--json"], root);
     try {
-      const out = execFileSync("npm", ["audit", "--json"], { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
-      const data = JSON.parse(out);
+      const data = JSON.parse(out || "{}");
       const vulns = data.vulnerabilities || {};
       for (const [name, v] of Object.entries(vulns)) {
         findings.push({
@@ -72,30 +76,56 @@ export function runDependencyAudit(root) {
           description: `${v.severity} severity vulnerability in dependency "${name}"`,
           file: "package.json",
           line: 0,
-          severity: v.severity || "moderate",
+          severity: normalizeSeverity(v.severity || "moderate"),
         });
       }
-    } catch (e) {
+    } catch { /* ignore */ }
+  }
+  if (has("pnpm") && existsSync(join(root, "pnpm-lock.yaml"))) {
+    const out = runCommandStdout("pnpm", ["audit", "--json"], root);
+    try {
+      const data = JSON.parse(out || "{}");
+      for (const adv of Object.values(data.advisories || {})) {
+        findings.push({
+          scanner: "vulns",
+          rule: `pnpm:${adv.module_name || adv.id}`,
+          description: `${adv.severity || "moderate"} severity vulnerability in "${adv.module_name}" — ${adv.title || ""}`,
+          file: "pnpm-lock.yaml",
+          line: 0,
+          severity: normalizeSeverity(adv.severity || "moderate"),
+        });
+      }
+    } catch { /* ignore */ }
+  }
+  if (has("yarn") && existsSync(join(root, "yarn.lock"))) {
+    const out = runCommandStdout("yarn", ["audit", "--json"], root);
+    for (const line of out.split("\n")) {
+      if (!line.trim()) continue;
       try {
-        const data = JSON.parse(e.stdout || "{}");
-        const vulns = data.vulnerabilities || {};
-        for (const [name, v] of Object.entries(vulns)) {
+        const obj = JSON.parse(line);
+        const adv = obj.type === "auditAdvisory" ? obj.data?.advisory : null;
+        if (adv) {
           findings.push({
             scanner: "vulns",
-            rule: `npm:${name}`,
-            description: `${v.severity} severity vulnerability in dependency "${name}"`,
-            file: "package.json",
+            rule: `yarn:${adv.module_name}`,
+            description: `${adv.severity || "moderate"} severity vulnerability in "${adv.module_name}" — ${adv.title || ""}`,
+            file: "yarn.lock",
             line: 0,
-            severity: v.severity || "moderate",
+            severity: normalizeSeverity(adv.severity || "moderate"),
           });
         }
-      } catch {
-        /* ignore */
-      }
+      } catch { /* ignore */ }
     }
   }
   // Python
-  if (has("pip-audit") && (existsSync(join(root, "requirements.txt")) || existsSync(join(root, "pyproject.toml")) || existsSync(join(root, "Pipfile")))) {
+  if (
+    has("pip-audit") &&
+    (existsSync(join(root, "requirements.txt")) ||
+      existsSync(join(root, "pyproject.toml")) ||
+      existsSync(join(root, "Pipfile")) ||
+      existsSync(join(root, "poetry.lock")) ||
+      existsSync(join(root, "uv.lock")))
+  ) {
     const pip = runPipAudit(root);
     findings.push(...pip.findings);
   }
@@ -203,16 +233,7 @@ function runCargoAudit(root) {
 function runBundlerAudit(root) {
   const cmd = has("bundle-audit") ? "bundle-audit" : has("bundler-audit") ? "bundler-audit" : null;
   if (!cmd) return { available: false, findings: [] };
-  let out = "";
-  try {
-    // exit 0 = no vulnerabilities found
-    execFileSync(cmd, ["check", "--update"], {
-      cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-    });
-    return { available: true, findings: [] };
-  } catch (e) {
-    out = e.stdout || "";
-  }
+  const out = runCommandStdout(cmd, ["check"], root);
   const findings = [];
   // Text output has blocks separated by blank lines; each block has Name/CVE/Title
   const blocks = out.split(/\n(?=Name:)/);
@@ -271,12 +292,9 @@ function runComposerAudit(root) {
 // Python dependency CVE scan via pip-audit.
 function runPipAudit(root) {
   if (!has("pip-audit")) return { available: false, findings: [] };
+  const out = runCommandStdout("pip-audit", ["--format", "json"], root);
   try {
-    const out = execFileSync("pip-audit", ["--format", "json"], {
-      cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const data = JSON.parse(out);
+    const data = JSON.parse(out || "{}");
     const findings = (data.dependencies || []).flatMap((dep) =>
       (dep.vulns || []).map((v) => ({
         scanner: "vulns",
@@ -284,26 +302,11 @@ function runPipAudit(root) {
         description: `${v.severity || "moderate"} severity vulnerability in Python dependency "${dep.name}" (${v.id || "unknown"})`,
         file: "requirements.txt",
         line: 0,
-        severity: v.severity || "moderate",
+        severity: normalizeSeverity(v.severity || "moderate"),
       }))
     );
     return { available: true, findings };
   } catch (e) {
-    try {
-      const data = JSON.parse(e.stdout || "{}");
-      const findings = (data.dependencies || []).flatMap((dep) =>
-        (dep.vulns || []).map((v) => ({
-          scanner: "vulns",
-          rule: `pip:${dep.name}`,
-          description: `${v.severity || "moderate"} severity vulnerability in Python dependency "${dep.name}" (${v.id || "unknown"})`,
-          file: "requirements.txt",
-          line: 0,
-          severity: v.severity || "moderate",
-        }))
-      );
-      return { available: true, findings };
-    } catch {
-      return { available: true, findings: [], error: e.message };
-    }
+    return { available: true, findings: [], error: e.message };
   }
 }

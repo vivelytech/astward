@@ -49,9 +49,10 @@ export function rewriteClaudeConfig(root, configPath, serverName, guardPort, gua
   if (def._astwardGuarded) return false;
 
   const original = JSON.parse(JSON.stringify(def));
-  if (def.url) {
+  const isHttp = Boolean(def.url);
+  if (isHttp) {
     // HTTP server → route through local guard proxy
-    def.url = `http://localhost:${guardPort}/mcp/${encodeURIComponent(serverName)}`;
+    def.url = `http://127.0.0.1:${guardPort}/mcp/${encodeURIComponent(serverName)}`;
   } else {
     // stdio server → Guard spawns the real one. Stash the original to relaunch.
     const realCmd = def.command;
@@ -66,7 +67,13 @@ export function rewriteClaudeConfig(root, configPath, serverName, guardPort, gua
 
   const m = readManifest(root);
   m.guarded = m.guarded.filter(g => !(g.configPath === configPath && g.serverName === serverName));
-  m.guarded.push({ configPath, serverName, transport: def.url ? "http" : "stdio", at: new Date().toISOString() });
+  m.guarded.push({
+    configPath,
+    serverName,
+    transport: isHttp ? "http" : "stdio",
+    targetUrl: isHttp ? original.url : undefined,
+    at: new Date().toISOString(),
+  });
   writeManifest(root, m);
   return true;
 }

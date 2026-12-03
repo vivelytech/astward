@@ -47,14 +47,13 @@ while vibe-coding at 2am.
 
 ## What it does
 
-- **Scan** — find secrets, vulnerable dependencies, and risky code patterns across 12+ languages.
+- **Scan** — find secrets (built-in regex + Shannon entropy + placeholder filtering), vulnerable dependencies, and risky code patterns across 12+ languages. Supports `--staged`, `--diff`, and `--history`.
 - **Clone-and-own attack detection** *(new in v1.2)* — flags the delivery structure behind the 0DIN attack on AI coding agents: setup/init scripts that fetch code from the network or a **DNS TXT record** and pipe it straight into a shell. Catches `curl|bash`, `dig … TXT | base64 -d | bash`, PowerShell `IEX(DownloadString)`, `eval` of fetched content, and process-substitution variants — then tells your agent, in `ASTWARD-SECRETS.md`, **not to run them**. It flags the dangerous *pattern*; it does not (and cannot) decode the remote payload — nothing can.
-- **Live watcher** — scans each file the moment you save it. Issues surface in your dashboard before you switch windows.
-- **Commit gate** — blocks commits containing secrets. Runs locally; each contributor enables it once with `astward install-hooks`.
-- **Pre-emptive leak protection** — writes a `ASTWARD-SECRETS.md` warning file that AI agents read, telling them which files contain real secrets and to refuse to read or transmit them. Plus a `quarantine` command that moves hardcoded secrets into a gitignored `.env` and replaces them with `process.env.*` / `os.environ[...]` references.
-- **Shield mode** *(power-user feature)* — local proxy that inspects and auto-redacts secrets in agent traffic it can see in plaintext (explicit-proxy / API-key agents where you control the base URL). For HTTPS tunnels it logs and can block destination hosts — it does **not** decrypt TLS.
-- **LLM proxy** — for API-key agents, inspects prompts/responses for data leaks and prompt-injection. Auto-detects the provider.
-- **Dashboard** — a bright local web view of all activity (localhost only, token-authenticated by default).
+- **Live watcher** — scans each file the moment you save it (including newly created folders, respecting `.gitignore` and `.astwardignore`). Issues surface in your dashboard before you switch windows.
+- **Commit gate** — blocks commits containing secrets (scans staged git blobs via `--staged`). Runs locally; each contributor enables it once with `astward init --hooks`.
+- **Pre-emptive leak protection** — writes a `ASTWARD-SECRETS.md` warning file that AI agents read, telling them which files contain real secrets and to refuse to read or transmit them. Plus `astward scan --fix` (quarantine) that moves hardcoded JS/TS/Python secrets into a gitignored `.env` and replaces them with `process.env.*` / `os.environ[...]` references.
+- **Shield mode** *(power-user feature)* — local proxy (`127.0.0.1` only) that inspects and auto-redacts secrets in agent traffic it can see in plaintext (explicit-proxy / API-key agents where you control the base URL), with SSE streaming support. For HTTPS tunnels it logs and can block destination hosts — it does **not** decrypt TLS.
+- **Interactive Security Console** — a local dark/light web console (`127.0.0.1`, 128-bit token auth by default) with a Security Posture score, one-click Scan Now, Quarantine diff preview, Ignore/Disable triage, policy editor, and HTML/SARIF/JSON exports.
 - **Reports** — export a standalone HTML audit report anytime. SARIF output drops straight into GitHub Advanced Security.
 
 ---
@@ -90,12 +89,14 @@ That makes the `astward` command available globally.
 
 ```bash
 cd your-project
-astward start          # friendly setup wizard (asks your run preference)
-astward go             # start watcher + dashboard together (one command)
-astward install-hooks  # block commits that contain secrets
-astward scan           # one-off full scan
-astward export         # save an HTML audit report
+astward init           # friendly setup wizard (use --yes in CI)
+astward up             # start watcher + security console together
+astward init --hooks   # block commits that contain staged secrets
+astward scan           # one-off full scan (--staged, --diff, --history)
+astward scan --export  # save an HTML audit report
 ```
+
+> **7 core commands:** `init`, `up`/`down`/`status`, `scan`, `shield`, `guard`, `ci`, `config`. Legacy aliases (`start`, `go`, `stop`, `proxy`, `unguard`, `quarantine`, `hook`, `export`, `generate-ci`, `setup`) remain supported.
 
 ---
 
@@ -154,9 +155,10 @@ That's it. Astward:
 AI agents increasingly act through **MCP servers** (filesystem, GitHub, database, etc.). Every tool call — `read_file`, `run_sql`, `delete_*`, `send_email` — currently runs unguarded. Astward Guard is a local security checkpoint that sits in front of your MCP servers and inspects every call.
 
 ```bash
-astward guard          # auto-discovers your MCP servers, asks, then protects them
+astward guard          # auto-discovers your MCP servers and protects them (stdio + HTTP)
 astward guard --list   # just show what was found
-astward unguard        # restore everything to original
+astward guard status   # show guarded servers
+astward guard off      # restore everything to original
 ```
 
 Guard reads the same config files your agents use (Claude Desktop, Claude Code, Cursor, Windsurf, Codex), so it finds your MCP servers automatically — no manual setup. For each one it:
@@ -283,18 +285,17 @@ Set the mode in `.astwardrc.json`:
 { "proxy": { "mode": "redact" } }
 ```
 
-### One command to run everything: `astward go`
+### One command to run everything: `astward up`
 
-The setup wizard asks how you want it to run, and `astward go` remembers it:
+The setup wizard asks how you want it to run, and `astward up` (or `astward go`) starts it:
 
 - **Background** — runs quietly with no terminal window to keep open. Stop it
-  anytime with `astward stop`, check it with `astward status`.
-- **Terminal** — runs the watcher + dashboard in one window so you can watch the
-  live output. Press Ctrl+C to stop.
+  anytime with `astward down`, check it with `astward status`.
+- **Terminal** — runs the watcher + console in one window (`astward up --fg`) so
+  you can watch live output. Press Ctrl+C to stop.
 
-You can still run pieces individually (`astward watch`, `astward dashboard`)
-if you prefer. Type `astward` with no command anytime to see the dashboard URL
-or how to start it.
+You can also run pieces individually (`astward up --watch`, `astward up --dash`)
+or type `astward` with no command anytime to see the console URL.
 
 ---
 
@@ -386,7 +387,7 @@ const port = 8080
 ### Run it
 
 ```bash
-astward test-rules fixtures/
+astward scan --test fixtures/
 ```
 
 Output:
@@ -439,17 +440,20 @@ Works in any language — Astward just looks for `astward:ignore` in the line te
 ## Tool selection
 
 ```bash
-astward setup            # list tools and what's enabled
-astward enable <tool>    # watch / proxy / dashboard / alerts / hooks
-astward disable <tool>
+astward config                 # list tools and toggle interactively
+astward config enable <tool>   # watch / proxy / dashboard / alerts / hooks
+astward config disable <tool>
 ```
 
 ## Optional: deeper scanning
 
-If `semgrep` (multi-language SAST) and a dependency auditor (`npm audit`,
-`pip-audit`) are installed on the machine, Astward uses them automatically. If
-not, the built-in secret scanner, watcher, commit gate, and dashboard still work
-on their own.
+If `semgrep` (multi-language SAST) and dependency auditors (`npm`, `pnpm`, `yarn`,
+`pip-audit` for `requirements.txt`/`pyproject.toml`/`poetry.lock`/`uv.lock`,
+`govulncheck`, `cargo audit`, `bundle-audit`, `composer`) are installed on the
+machine, Astward uses them automatically. You can also add a `.astwardignore` file
+alongside `.gitignore` to exclude extra paths. If no external tools are installed,
+the built-in secret scanner, watcher, commit gate, and console still work on
+their own.
 
 ---
 
@@ -488,8 +492,14 @@ jobs:
 # Machine-readable JSON (for scripts and CI pipelines)
 astward scan --ci
 
-# Only scan changed files (for PR checks)
+# Only scan git-staged changes (used by pre-commit hook)
+astward scan --staged
+
+# Only scan changed + untracked files (for PR checks)
 astward scan --diff
+
+# Scan recent git commit history (default: last 20 commits)
+astward scan --history
 
 # Strict mode — fail on warnings too, not just blocked secrets
 astward scan --strict --ci
@@ -500,7 +510,7 @@ astward scan --strict --ci
 
 ### Other CI platforms
 
-Run `astward generate-ci` for an interactive wizard that produces ready-to-use
+Run `astward ci` (or `astward generate-ci`) for an interactive wizard that produces ready-to-use
 config files for GitHub Actions, GitLab CI, CircleCI, Azure DevOps, Bitbucket
 Pipelines, Jenkins, or a generic shell script. Supports CI-only or CI+CD modes,
 optional Docker/Trivy scanning, and strict-mode gates.
@@ -517,20 +527,20 @@ plaintext file an agent could read. Astward does this locally:
   `ASTWARD-SECRETS.md` listing files that contain real secrets, with an
   explicit instruction to AI agents not to read or transmit them. Agents that
   read your project files (Claude Code, Cursor, etc.) see this and steer clear.
-- **`astward quarantine`** — previews secrets it can move out of source code
+- **`astward scan --fix`** *(or `astward quarantine`)* — previews secrets it can move out of JS/TS/Python source code
   into a gitignored `.env`, replacing them with `os.environ[...]` /
   `process.env.*` references. **Dry-run by default.** Run
-  `astward quarantine --apply` to apply — a unified diff is shown first,
+  `astward scan --fix --apply` to apply — a unified diff is shown first,
   and you confirm before any file is touched. (Conservative: only rewrites
   clear `NAME = "value"` assignments; review the diff and paste real values
   into `.env`.)
-- **Commit gate** — `astward install-hooks` blocks any commit containing a
-  secret, so it can't reach your repo in the first place.
+- **Commit gate** — `astward init --hooks` blocks any commit containing a
+  staged secret, so it can't reach your repo in the first place.
 
 ### Custom command alias
 
 ```bash
-astward alias aw     # now you can type `aw scan`, `aw go`, etc.
+astward config alias aw     # now you can type `aw scan`, `aw up`, etc.
 ```
 
 ### Honest note on agent traffic
@@ -546,8 +556,8 @@ leaks, not the transmission.
 ## Uninstall
 
 ```bash
-astward uninstall              # shows a final report, removes project files
-npm uninstall -g @vivelytech/astward       # removes the command
+astward init --uninstall                 # shows a final report, removes project files
+npm uninstall -g @vivelytech/astward     # removes the command
 ```
 
 ---

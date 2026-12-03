@@ -11,6 +11,18 @@ function hashContent(content) {
   return createHash("sha256").update(content).digest("hex").slice(0, 16);
 }
 
+// Hash scanner-relevant config so changing rules, allow-list, or minConfidence
+// invalidates stale cached findings.
+export function hashScannerConfig(config) {
+  const payload = JSON.stringify({
+    customRules: config.customRules || [],
+    allow: config.allow || [],
+    ruleOverrides: config.ruleOverrides || {},
+    minConfidence: config.scanners?.minConfidence ?? null,
+  });
+  return hashContent(payload);
+}
+
 function cachePath(root) {
   return join(root, ".astward", "cache.json");
 }
@@ -22,6 +34,7 @@ export function readCache(root) {
     const data = JSON.parse(readFileSync(p, "utf8"));
     // migrate old format ({path: hashString}) → new ({path: {hash, findings}})
     for (const k of Object.keys(data)) {
+      if (k === "_configHash") continue;
       if (typeof data[k] === "string") data[k] = { hash: data[k], findings: null };
     }
     return data;

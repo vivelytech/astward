@@ -4,6 +4,7 @@
 
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { validateConfig } from "./schema.js";
 
 export const DEFAULT_CONFIG = {
@@ -137,7 +138,7 @@ export function loadConfig(root = process.cwd()) {
 export function ensureDashboardToken(root = process.cwd()) {
   const cfg = loadConfig(root);
   if (cfg.dashboard?.auth === "off" || cfg.dashboard?.token) return cfg;
-  const token = Math.random().toString(36).slice(2, 10);
+  const token = randomBytes(16).toString("hex");
   const path = join(root, ".astwardrc.json");
   try {
     const onDisk = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : { ...DEFAULT_CONFIG };
@@ -150,13 +151,18 @@ export function ensureDashboardToken(root = process.cwd()) {
 function deepMerge(base, override, extra = {}) {
   const out = { ...base, ...extra };
   for (const k of Object.keys(override)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
     if (
       override[k] &&
       typeof override[k] === "object" &&
       !Array.isArray(override[k]) &&
-      typeof base[k] === "object"
+      base[k] &&
+      typeof base[k] === "object" &&
+      !Array.isArray(base[k])
     ) {
       out[k] = deepMerge(base[k], override[k]);
+    } else if (Array.isArray(base[k]) && !Array.isArray(override[k])) {
+      out[k] = base[k];
     } else {
       out[k] = override[k];
     }

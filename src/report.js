@@ -14,7 +14,7 @@ export function buildReport(root = process.cwd()) {
 
   const rows = (latest.findings || []).map((f) => `
     <tr>
-      <td><span class="tag t-${f.action}">${f.action}</span></td>
+      <td><span class="tag t-${esc(f.action)}">${esc(f.action)}</span></td>
       <td>${esc(f.scanner)}</td>
       <td><code>${esc(f.rule)}</code></td>
       <td>${esc(f.file)}:${f.line || "-"}</td>
