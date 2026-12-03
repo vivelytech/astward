@@ -3,12 +3,13 @@
 // persist the audit log. This is the "Decide / Enforce / Report" core.
 
 import { readFileSync, mkdirSync, existsSync, statSync, readdirSync } from "node:fs";
-import { join, relative, dirname, sep } from "node:path";
+import { join, relative, dirname, sep, basename } from "node:path";
+import { execFileSync } from "node:child_process";
 import { loadConfig, effectiveAction } from "./config.js";
 import { atomicReadJSON, atomicWriteJSON } from "./lockstore.js";
 import { scanText } from "./scanners/secrets.js";
 import { scanExecPatterns } from "./scanners/execpatterns.js";
-import { readCache, writeCache, hasFileChanged, updateCacheEntry } from "./cache.js";
+import { readCache, writeCache, hasFileChanged, updateCacheEntry, hashScannerConfig } from "./cache.js";
 import { runSemgrep, runDependencyAudit } from "./scanners/external.js";
 
 export const TEXT_EXT = new Set([
@@ -61,40 +62,53 @@ export const SKIP_DIRS = new Set([
   "out", ".output", ".svelte-kit", ".nuxt", ".parcel-cache",
 ]);
 
-// Parse .gitignore into simple glob patterns we can check against relative paths.
-function loadGitignore(root) {
-  const giPath = join(root, ".gitignore");
-  if (!existsSync(giPath)) return [];
-  try {
-    const content = readFileSync(giPath, "utf8");
-    return content
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("#"));
-  } catch {
-    return [];
+export const SPECIAL_FILES = new Set(["Dockerfile", "Makefile", "Jenkinsfile", "Procfile", ".env"]);
+
+export function isScannableFile(filename) {
+  if (SPECIAL_FILES.has(filename) || filename.startsWith(".env.")) return true;
+  const dot = filename.lastIndexOf(".");
+  return dot >= 0 && TEXT_EXT.has(filename.slice(dot));
+}
+
+// Parse .gitignore and .astwardignore into simple glob patterns we can check against relative paths.
+export function loadGitignore(root) {
+  const patterns = [];
+  for (const name of [".gitignore", ".astwardignore"]) {
+    const p = join(root, name);
+    if (!existsSync(p)) continue;
+    try {
+      const content = readFileSync(p, "utf8");
+      for (const raw of content.split(/\r?\n/)) {
+        const l = raw.trim();
+        if (l && !l.startsWith("#") && !l.startsWith("!")) patterns.push(l);
+      }
+    } catch { /* ignore */ }
   }
+  return patterns;
 }
 
 // Check if a relative path matches any gitignore pattern.
 // Supports: exact names, *.ext, dir/, and prefix patterns.
-function isGitignored(relPath, patterns) {
+export function isGitignored(relPath, patterns) {
   // Normalize Windows backslashes to forward slashes so matching works cross-OS.
   const norm = relPath.replace(/\\/g, "/");
   const parts = norm.split("/");
   const filename = parts[parts.length - 1];
   for (const pat of patterns) {
     if (!pat) continue;
-    const p = pat.replace(/\\/g, "/");
+    const p = pat.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!p) continue;
     // *.ext pattern
     if (p.startsWith("*.")) {
       const ext = p.slice(1); // e.g. ".log"
       if (filename.endsWith(ext)) return true;
+      continue;
     }
     // directory/ pattern — match any segment
     if (p.endsWith("/")) {
       const dir = p.slice(0, -1);
       if (parts.includes(dir)) return true;
+      continue;
     }
     // exact name match — match any path segment
     if (parts.includes(p)) return true;
@@ -114,7 +128,7 @@ function walk(dir, root, acc = [], gitignorePatterns = []) {
     let st;
     try { st = statSync(full); } catch { continue; }
     if (st.isDirectory()) walk(full, root, acc, gitignorePatterns);
-    else if (TEXT_EXT.has(name.slice(name.lastIndexOf(".")))) acc.push(full);
+    else if (isScannableFile(name)) acc.push(full);
   }
   return acc;
 }
@@ -180,11 +194,17 @@ export function scanProject(root = process.cwd(), { files = null, onProgress = n
   // 1. secrets (built-in, always on) — scan provided files or whole tree
   report_progress("collect", { message: "Finding files to scan…" });
   const gitignorePatterns = loadGitignore(root);
-  const targetFiles = files || walk(root, root, [], gitignorePatterns);
+  const targetFiles = files
+    ? files.filter((f) => existsSync(f) && isScannableFile(basename(f)))
+    : walk(root, root, [], gitignorePatterns);
   const total = targetFiles.length;
   report_progress("collected", { total });
 
-  const cache = readCache(root);
+  const cfgHash = hashScannerConfig(config);
+  let cache = readCache(root);
+  if (cache._configHash !== cfgHash) {
+    cache = { _configHash: cfgHash };
+  }
   let cacheHits = 0;
   let i = 0;
   for (const f of targetFiles) {
@@ -241,6 +261,120 @@ export function scanProject(root = process.cwd(), { files = null, onProgress = n
 
   writeLog(root, config, report);
   return report;
+}
+
+function isExcludedRelPath(rel, gitignorePatterns) {
+  const parts = rel.replace(/\\/g, "/").split("/");
+  if (parts.some((p) => SKIP_DIRS.has(p))) return true;
+  if (gitignorePatterns.length && isGitignored(rel, gitignorePatterns)) return true;
+  return false;
+}
+
+// Scan only git-staged file contents (`git show :file`) so unstaged dirty
+// files in the working tree don't falsely block or slip past a commit.
+export function scanStaged(root = process.cwd()) {
+  const config = loadConfig(root);
+  const startedAt = new Date().toISOString();
+  const gitignorePatterns = loadGitignore(root);
+  const stagedOut = execFileSync("git", ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--relative", "-z", "--diff-filter=ACMRT"], {
+    cwd: root,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const relFiles = stagedOut
+    .split("\0")
+    .filter(Boolean)
+    .filter((f) => isScannableFile(basename(f)) && !isExcludedRelPath(f, gitignorePatterns));
+  const so = scannerOpts(config);
+  let findings = [];
+
+  for (const rel of relFiles) {
+    let content;
+    try {
+      content = execFileSync("git", ["show", `:${rel}`], {
+        cwd: root,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      continue;
+    }
+    findings.push(
+      ...scanText(content, rel, config.customRules || [], so),
+      ...scanExecPatterns(content, rel, so)
+    );
+  }
+
+  findings = applyDecisions(findings, config);
+  const blocked = findings.filter((f) => f.action === "block");
+  const warnings = findings.filter((f) => f.action === "warn");
+
+  return {
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    root,
+    stagedFiles: relFiles.length,
+    counts: { total: findings.length, blocked: blocked.length, warnings: warnings.length },
+    findings,
+  };
+}
+
+// Scan recent git commit history (added lines only) so secrets committed and
+// deleted before pushing don't slip into a remote repo.
+export function scanHistory(root = process.cwd(), { limit = 20 } = {}) {
+  const config = loadConfig(root);
+  const startedAt = new Date().toISOString();
+  const gitignorePatterns = loadGitignore(root);
+  const n = Math.max(1, Math.min(200, Number(limit) || 20));
+  const diffText = execFileSync("git", ["-c", "core.quotePath=false", "log", `-n`, String(n), "-p", "--no-color", "--unified=0"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+
+  const so = scannerOpts(config);
+  let commit = "";
+  let file = "";
+  let lineNum = 0;
+  let inHeader = false;
+  let findings = [];
+
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    const cm = rawLine.match(/^commit ([0-9a-f]{7,40})/);
+    if (cm) { commit = cm[1].slice(0, 7); file = ""; inHeader = false; continue; }
+    if (rawLine.startsWith("diff --git ")) { inHeader = true; file = ""; continue; }
+    if (inHeader && rawLine.startsWith("+++ b/")) { file = rawLine.slice(6); continue; }
+    if (inHeader && rawLine.startsWith("+++ /dev/null")) { file = ""; continue; }
+    const hm = rawLine.match(/^@@ .* \+(\d+)/);
+    if (hm) { lineNum = Number(hm[1]); inHeader = false; continue; }
+    if (!inHeader && rawLine.startsWith("+")) {
+      if (file && isScannableFile(basename(file)) && !isExcludedRelPath(file, gitignorePatterns)) {
+        const text = rawLine.slice(1);
+        const label = commit ? `${file}@${commit}` : file;
+        const hits = [
+          ...scanText(text, label, config.customRules || [], so),
+          ...scanExecPatterns(text, label, so),
+        ];
+        for (const h of hits) findings.push({ ...h, line: lineNum });
+      }
+      lineNum++;
+    }
+  }
+
+  findings = applyDecisions(findings, config);
+  const blocked = findings.filter((f) => f.action === "block");
+  const warnings = findings.filter((f) => f.action === "warn");
+
+  return {
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    root,
+    commitsScanned: n,
+    counts: { total: findings.length, blocked: blocked.length, warnings: warnings.length },
+    findings,
+  };
 }
 
 export function writeLog(root, config, report) {

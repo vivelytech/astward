@@ -13,8 +13,7 @@
 // A dry-run is always returned so callers can show diffs and ask the user first.
 
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync } from "node:fs";
-import { join, dirname, relative } from "node:path";
-import { scanText } from "./scanners/secrets.js";
+import { join, dirname, basename, extname, resolve, sep } from "node:path";
 
 // ── 1. Agent-readable warning ────────────────────────────────────────────────
 // Agents like Claude Code read project files. A clear warning file in the repo
@@ -112,13 +111,41 @@ export function writeAgentWarning(root, findings) {
 // `public`/`private`/`readonly` class fields) are recognized, not just bare
 // `NAME = value` assignments.
 const ASSIGNMENT_RE =
-  /^(\s*)((?:export\s+)?(?:const|let|var)\s+|(?:public|private|protected|readonly)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*([=:])\s*["']([^"']{6,})["'](.*)$/;
+  /^(\s*)((?:export\s+)?(?:const|let|var)\s+|(?:public|private|protected|readonly)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*([=:])\s*(["'])((?:\\.|(?!\5)[^\\]){6,})\5(\s*(?:[;,]\s*)?(?:\/\/.*|#.*)?)$/;
+
+const JS_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
+const PY_EXTS = new Set([".py", ".pyw"]);
+
+function readExistingEnvKeys(envPath) {
+  const keys = new Set();
+  if (!existsSync(envPath)) return keys;
+  try {
+    for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+      if (m) keys.add(m[1]);
+    }
+  } catch { /* ignore */ }
+  return keys;
+}
+
+function uniqueEnvKey(baseKey, usedKeys) {
+  if (!usedKeys.has(baseKey)) {
+    usedKeys.add(baseKey);
+    return baseKey;
+  }
+  let idx = 2;
+  while (usedKeys.has(`${baseKey}_${idx}`)) idx++;
+  const next = `${baseKey}_${idx}`;
+  usedKeys.add(next);
+  return next;
+}
 
 export function quarantineSecrets(root, findings, { apply = false } = {}) {
   const secretFindings = findings.filter((f) => f.scanner === "secrets");
   const changes = [];
   const skipped = [];
   const envPath = join(root, ".env");
+  const usedEnvKeys = readExistingEnvKeys(envPath);
   let envAdded = [];
 
   // group by file so we edit each file once
@@ -129,7 +156,25 @@ export function quarantineSecrets(root, findings, { apply = false } = {}) {
   }
 
   for (const [relFile, fs] of Object.entries(byFile)) {
-    const abs = join(root, relFile);
+    const base = basename(relFile);
+    if (base === ".env" || base.startsWith(".env.")) {
+      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "already in a .env file" });
+      continue;
+    }
+    const ext = extname(relFile).toLowerCase();
+    const isPy = PY_EXTS.has(ext);
+    const isJs = JS_EXTS.has(ext);
+    if (!isPy && !isJs) {
+      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: `auto-rewrite only supports JS/TS and Python files — move to .env manually` });
+      continue;
+    }
+
+    const rootAbs = resolve(root);
+    const abs = resolve(rootAbs, relFile);
+    if (abs !== rootAbs && !abs.startsWith(rootAbs + sep)) {
+      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "path outside project root" });
+      continue;
+    }
     if (!existsSync(abs)) {
       for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "file no longer exists" });
       continue;
@@ -163,9 +208,8 @@ export function quarantineSecrets(root, findings, { apply = false } = {}) {
         });
         continue;
       }
-      const [, indent, prefix = "", name, op, , tail] = m;
-      const envKey = name.toUpperCase();
-      const isPy = abs.endsWith(".py");
+      const [, indent, prefix = "", name, op, , , tail] = m;
+      const envKey = uniqueEnvKey(name.toUpperCase(), usedEnvKeys);
       const ref = isPy ? `os.environ["${envKey}"]` : `process.env.${envKey}`;
       const newLine = `${indent}${prefix}${name} ${op} ${ref}${tail}`;
       newLines[idx] = newLine;

@@ -5,6 +5,7 @@
 //   "alerts": { "enabled": true, "webhook": "https://hooks.slack.com/...", "on": ["block"] }
 
 import { request as httpsRequest } from "node:https";
+import { request as httpRequest } from "node:http";
 import { URL } from "node:url";
 
 // Decide if an event should alert, based on config.alerts.on (["block"] | ["block","warn"])
@@ -27,10 +28,13 @@ export function sendAlert(config, { summary, details }) {
   if (!a || !a.webhook) return;
   let url;
   try { url = new URL(a.webhook); } catch { return; }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return;
   const body = formatPayload(a.webhook, summary, details);
-  const req = httpsRequest(
+  const reqFn = url.protocol === "http:" ? httpRequest : httpsRequest;
+  const req = reqFn(
     {
       hostname: url.hostname,
+      port: url.port ? Number(url.port) : (url.protocol === "http:" ? 80 : 443),
       path: url.pathname + url.search,
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
@@ -40,6 +44,46 @@ export function sendAlert(config, { summary, details }) {
   req.on("error", () => {}); // never crash the tool because an alert failed
   req.write(body);
   req.end();
+}
+
+// Send a test ping and resolve with { ok, status, error } so the dashboard UI can report delivery.
+export function sendTestWebhook(webhookUrl) {
+  return new Promise((resolve) => {
+    let url;
+    try { url = new URL(String(webhookUrl || "").trim()); } catch {
+      resolve({ ok: false, error: "Invalid webhook URL" });
+      return;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      resolve({ ok: false, error: "Webhook must use http:// or https://" });
+      return;
+    }
+    if (url.hostname === "169.254.169.254" || url.hostname === "metadata.google.internal") {
+      resolve({ ok: false, error: "Blocked metadata host" });
+      return;
+    }
+    const body = formatPayload(webhookUrl, "test alert", "• Webhook connection verified from Astward dashboard.");
+    const reqFn = url.protocol === "http:" ? httpRequest : httpsRequest;
+    const req = reqFn(
+      {
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : (url.protocol === "http:" ? 80 : 443),
+        path: url.pathname + url.search,
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+        timeout: 6000,
+      },
+      (res) => {
+        res.resume();
+        const ok = res.statusCode >= 200 && res.statusCode < 300;
+        resolve({ ok, status: res.statusCode, error: ok ? null : `HTTP ${res.statusCode}` });
+      }
+    );
+    req.on("timeout", () => { req.destroy(); resolve({ ok: false, error: "Request timed out" }); });
+    req.on("error", (e) => resolve({ ok: false, error: e.message }));
+    req.write(body);
+    req.end();
+  });
 }
 
 // Convenience: given a finished report, alert if any blocked findings exist.

@@ -1,6 +1,6 @@
 {
   "name": "@vivelytech/astward",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "The local security sidecar that watches what your AI agent reads and writes. Catches leaked secrets, vulnerable dependencies, and risky code before they ship. Fully local. No cloud. No accounts.",
   "type": "module",
   "bin": {

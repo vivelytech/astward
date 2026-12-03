@@ -59,10 +59,11 @@ export function detectProvider(req, fallbackHost = "api.anthropic.com") {
   if (h["x-astward-upstream"]) {
     try {
       const u = new URL(h["x-astward-upstream"]);
-      return { name: "custom", host: u.host };
+      const port = u.port ? Number(u.port) : (u.protocol === "http:" ? 80 : 443);
+      return { name: "custom", host: u.hostname, port, protocol: u.protocol };
     } catch { /* ignore */ }
   }
-  return { name: "fallback", host: fallbackHost };
+  return { name: "fallback", host: fallbackHost, port: 443, protocol: "https:" };
 }
 
 export { PROVIDERS };

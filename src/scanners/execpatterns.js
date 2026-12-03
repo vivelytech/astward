@@ -21,6 +21,8 @@
 // concatenated fragments, so this source file does not literally contain the
 // strings it detects — scanning Astward's own source stays clean.
 
+import { applyOverride, isAllowed } from "./secrets.js";
+
 const SHELLS = "(?:ba)?sh|zsh|dash|ksh|python3?|perl|ruby|node|php";
 const FETCHERS = "curl|wget|fetch|http";
 const DNS_TOOLS = "dig|nslookup|host|drill|resolvectl";
@@ -112,34 +114,6 @@ function isLikelyInertContext(line, filename) {
   // The dangerous fragment sits inside a quoted string / template literal /
   // regex — i.e. there's a quote or backtick before the interpreter keyword.
   if (/["'`]/.test(line)) return true;
-  return false;
-}
-
-function applyOverride(p, overrides) {
-  if (!overrides) return p;
-  const ov = overrides[p.rule];
-  if (!ov) return p;
-  if (ov.enabled === false) return null;
-  return {
-    ...p,
-    severity: ov.severity || p.severity,
-    confidence: typeof ov.confidence === "number" ? ov.confidence : p.confidence,
-    desc: ov.description || p.desc,
-  };
-}
-
-function isAllowed(value, allowList) {
-  if (!allowList || !allowList.length) return false;
-  for (const entry of allowList) {
-    if (typeof entry === "string") {
-      if (value.includes(entry)) return true;
-    } else if (entry && entry.pattern) {
-      try {
-        const re = new RegExp(entry.pattern, entry.flags || "i");
-        if (re.test(value)) return true;
-      } catch { /* invalid regex — skip */ }
-    }
-  }
   return false;
 }
 

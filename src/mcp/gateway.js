@@ -6,10 +6,13 @@
 // preserved because we forward line-by-line, never buffering the whole exchange.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, existsSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { join, dirname, posix } from "node:path";
 import { homedir } from "node:os";
-import { scanText, PATTERNS } from "../scanners/secrets.js";
+import { loadConfig } from "../config.js";
+import { scannerOpts } from "../engine.js";
+import { scanText } from "../scanners/secrets.js";
+import { redactSecrets } from "../proxy-common.js";
 
 // Patterns that suggest a tool response is trying to inject instructions.
 // clone-and-own delivery structures arriving via tool responses. Built from
@@ -29,68 +32,123 @@ const INJECTION = [
 
 function auditPath(root) { return join(root, ".astward", "mcp-audit.json"); }
 
-function loadGuardPolicy(root) {
-  try {
-    const cfg = JSON.parse(readFileSync(join(root, ".astwardrc.json"), "utf8"));
-    return cfg.guard || {};
-  } catch {
-    return {};
-  }
+export function loadGuardPolicy(root) {
+  const cfg = loadConfig(root);
+  return {
+    ...(cfg.guard || {}),
+    _scannerConfig: cfg,
+  };
 }
 
-function logAudit(root, entry) {
+export function logAudit(root, entry) {
   try {
     mkdirSync(dirname(auditPath(root)), { recursive: true });
     appendFileSync(auditPath(root), JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n");
   } catch { /* never let logging break the proxy */ }
 }
 
-// Expand ~ and check whether a path argument is in a blocked location.
-function isBlockedPath(str, blockPaths) {
-  if (typeof str !== "string") return false;
-  const home = homedir();
-  const expanded = str.replace(/^~(?=$|\/|\\)/, home);
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesBlockedTool(toolName, blockTools) {
+  const lower = String(toolName || "").toLowerCase();
+  if (!lower) return false;
+  return blockTools.some((raw) => {
+    const b = String(raw || "").toLowerCase().trim();
+    if (!b) return false;
+    if (b.endsWith("_")) {
+      const stem = escapeRegExp(b.slice(0, -1));
+      // Match prefix like rm_file / fs_rm_file / rm, never substrings like "confirm" or "format"
+      return new RegExp(`(^|[_-])${stem}($|[_-])`).test(lower);
+    }
+    const esc = escapeRegExp(b);
+    return new RegExp(`(^|[_-])${esc}`).test(lower);
+  });
+}
+
+function collectStrings(val, out = []) {
+  if (typeof val === "string") {
+    out.push(val);
+  } else if (Array.isArray(val)) {
+    for (const item of val) collectStrings(item, out);
+  } else if (val && typeof val === "object") {
+    for (const v of Object.values(val)) collectStrings(v, out);
+  }
+  return out;
+}
+
+// Expand ~, normalize `..` segments, and check whether a path argument is in a blocked location.
+export function isBlockedPath(str, blockPaths) {
+  if (typeof str !== "string" || !str) return false;
+  const home = homedir().replace(/\\/g, "/");
+  const expanded = str.replace(/\\/g, "/").replace(/^~(?=$|\/)/, home);
+  const normalized = posix.normalize(expanded);
+  const base = posix.basename(normalized);
+
   return blockPaths.some((bp) => {
-    const pat = bp.replace(/^~(?=$|\/|\\)/, home).replace(/\*\*/g, "").replace(/\\/g, "/");
-    return expanded.replace(/\\/g, "/").includes(pat.replace(/\/+$/, ""));
+    const rawPat = String(bp || "").replace(/\\/g, "/").trim();
+    if (!rawPat) return false;
+    if (rawPat.startsWith("**/")) {
+      const suffix = rawPat.slice(3).replace(/\/+$/, "");
+      return (
+        normalized === suffix ||
+        base === suffix ||
+        normalized.endsWith("/" + suffix) ||
+        normalized.includes("/" + suffix + "/")
+      );
+    }
+    const pat = posix.normalize(rawPat.replace(/^~(?=$|\/)/, home)).replace(/\/+$/, "");
+    return normalized === pat || normalized.startsWith(pat + "/") || normalized.includes("/" + pat.replace(/^\/+/, "") + "/");
   });
 }
 
 // Inspect an outbound JSON-RPC message (agent → tool). Returns
-// { action: "allow"|"block"|"redact", reason, redactedMessage }.
-function inspectOutbound(msg, policy) {
+// { action: "allow"|"warn"|"block"|"redact", reason, redactedMessage }.
+export function inspectOutbound(msg, policy = {}) {
   const mode = policy.mode || "warn";
+  if (mode === "off") return { action: "allow" };
+
   const blockPaths = policy.blockPaths || ["~/.ssh", "~/.aws", "**/.env", "~/.config"];
   const blockTools = policy.blockTools || ["delete_", "drop_", "rm_", "exec", "shell"];
 
   // only tool calls matter
-  if (msg.method !== "tools/call") return { action: "allow" };
+  if (msg?.method !== "tools/call") return { action: "allow" };
   const toolName = msg.params?.name || "";
-  const argsStr = JSON.stringify(msg.params?.arguments || {});
+  const args = msg.params?.arguments || {};
+  const argsStr = JSON.stringify(args);
 
   // blocked tool name?
-  if (blockTools.some((b) => toolName.toLowerCase().includes(b.replace(/_$/, "")))) {
-    if (mode === "block") return { action: "block", reason: `tool "${toolName}" is blocked by policy` };
+  if (matchesBlockedTool(toolName, blockTools)) {
+    const reason = `tool "${toolName}" matches blocked policy`;
+    if (mode === "block") return { action: "block", reason };
+    return { action: "warn", reason };
   }
-  // blocked path in arguments?
-  for (const v of Object.values(msg.params?.arguments || {})) {
+
+  // blocked path anywhere in arguments (top-level or nested)?
+  for (const v of collectStrings(args)) {
     if (isBlockedPath(v, blockPaths)) {
-      if (mode === "block") return { action: "block", reason: `access to a protected path was blocked` };
+      const reason = "access to a protected path matches policy";
+      if (mode === "block") return { action: "block", reason };
+      return { action: "warn", reason };
     }
   }
+
   // secrets in the arguments? redact them (reuse the real scan engine to detect,
-  // then replace the actual matched text using the same patterns).
+  // then replace using the shared redaction engine).
   if (policy.redactSecrets !== false) {
-    const findings = scanText(argsStr, "<mcp-call>");
+    const cfg = policy._scannerConfig || {};
+    const customRules = cfg.customRules || [];
+    const findings = scanText(argsStr, "<mcp-call>", customRules, scannerOpts(cfg));
     if (findings.length) {
-      let red = argsStr;
-      for (const p of PATTERNS) {
-        const re = new RegExp(p.re.source, p.re.flags.includes("g") ? p.re.flags : p.re.flags + "g");
-        red = red.replace(re, "[REDACTED]");
-      }
+      const red = redactSecrets(argsStr, customRules);
       try {
         const newArgs = JSON.parse(red);
-        return { action: "redact", reason: `${findings.length} secret(s) redacted`, redactedMessage: { ...msg, params: { ...msg.params, arguments: newArgs } } };
+        return {
+          action: "redact",
+          reason: `${findings.length} secret(s) redacted`,
+          redactedMessage: { ...msg, params: { ...msg.params, arguments: newArgs } },
+        };
       } catch {
         // redaction broke JSON structure — safer to BLOCK than leak the secret
         return { action: "block", reason: `${findings.length} secret(s) detected in tool call (could not safely redact)` };
@@ -101,9 +159,9 @@ function inspectOutbound(msg, policy) {
 }
 
 // Inspect an inbound JSON-RPC message (tool → agent) for injection / secrets.
-function inspectInbound(msg, policy) {
-  if (policy.scanInjection === false) return { action: "allow" };
-  const text = JSON.stringify(msg.result || msg.params || {});
+export function inspectInbound(msg, policy = {}) {
+  if (policy.scanInjection === false || policy.mode === "off") return { action: "allow" };
+  const text = JSON.stringify(msg?.result || msg?.params || {});
   for (const pat of INJECTION) {
     if (pat.test(text)) return { action: "flag", reason: "possible prompt-injection in tool response" };
   }
@@ -115,6 +173,12 @@ export function runStdioGateway({ root = process.cwd(), name = "mcp", serverArgv
   const policy = loadGuardPolicy(root);
   const [cmd, ...args] = serverArgv;
   const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "inherit"] });
+
+  child.on("error", (err) => {
+    logAudit(root, { server: name, dir: "outbound", action: "error", reason: `failed to spawn ${cmd}: ${err.message}` });
+    process.stderr.write(`[astward guard] failed to start "${cmd}": ${err.message}\n`);
+    process.exit(1);
+  });
 
   // agent → (us) → real server  : inspect each line
   let inBuf = "";
@@ -128,9 +192,11 @@ export function runStdioGateway({ root = process.cwd(), name = "mcp", serverArgv
       const verdict = inspectOutbound(msg, policy);
       logAudit(root, { server: name, dir: "outbound", method: msg.method, tool: msg.params?.name, action: verdict.action, reason: verdict.reason });
       if (verdict.action === "block") {
-        // respond to the agent with an error instead of forwarding
-        const err = { jsonrpc: "2.0", id: msg.id, error: { code: -32001, message: "Astward Guard blocked this call: " + verdict.reason } };
-        process.stdout.write(JSON.stringify(err) + "\n");
+        // respond to the agent with an error instead of forwarding (only if request has an id)
+        if (msg.id !== undefined) {
+          const err = { jsonrpc: "2.0", id: msg.id, error: { code: -32001, message: "Astward Guard blocked this call: " + verdict.reason } };
+          process.stdout.write(JSON.stringify(err) + "\n");
+        }
         continue;
       }
       const forward = verdict.action === "redact" ? verdict.redactedMessage : msg;

@@ -186,3 +186,26 @@ describe("customRules with confidence", () => {
     assert.ok(custom.confidence >= 0.7 && custom.confidence <= 0.9);
   });
 });
+
+describe("placeholder, test-context, and entropy scoring", () => {
+  it("silences obvious placeholders in generic-secret-assignment", () => {
+    const f = scanText('api_key = "changeme_placeholder_value"', "config.js");
+    assert.equal(f.length, 0);
+  });
+
+  it("down-weights heuristic assignments inside test/ files", () => {
+    const f = scanText('password = "not_a_real_prod_password_123"', "test/sample.test.js");
+    assert.equal(f.length, 0);
+  });
+
+  it("detects high-entropy proprietary secrets while ignoring normal strings", () => {
+    const high = scanText('WEBHOOK_SIGNING = "x8K9mP2vQ7nR4wL6zT3bY5cF8jH1dN0sA"', "app.js");
+    assert.ok(high.some(f => f.rule === "high-entropy-secret"));
+
+    const low = scanText('APP_GREETING = "welcome_to_astward_local_console"', "app.js");
+    assert.ok(!low.some(f => f.rule === "high-entropy-secret"));
+
+    const sha = scanText('CHECKSUM_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"', "app.js");
+    assert.ok(!sha.some(f => f.rule === "high-entropy-secret"));
+  });
+});
