@@ -1,60 +1,86 @@
-name: Publish to npm (Trusted Publishing)
+name: Publish to npm
 
-# Uses npm OIDC Trusted Publishing (no NPM_TOKEN secret required).
-# Only authorized non-draft GitHub Releases whose commit is an ancestor of
-# protected `master` are allowed to publish.
 on:
   release:
     types: [published]
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
-    name: Verify & Publish (@vivelytech/astward)
-    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+  verify:
+    name: Verify Release Tag and Tests
+    if: github.event.release.draft == false && github.event.release.prerelease == false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout release tag
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Verify release commit is on protected master
-        run: |
-          git fetch origin master
-          if ! git merge-base --is-ancestor HEAD origin/master; then
-            echo "::error::Release commit $(git rev-parse HEAD) is not an ancestor of origin/master."
-            exit 1
-          fi
-
-      - name: Verify release tag matches package.json version
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          PKG_VER=$(node -p 'JSON.parse(require("fs").readFileSync("package.json","utf8")).version')
-          if [ "$RELEASE_TAG" != "v$PKG_VER" ]; then
-            echo "::error::Tag $RELEASE_TAG does not match package.json version v$PKG_VER."
-            exit 1
-          fi
-
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
         with:
           node-version: "24"
 
-      - name: Ensure npm supports OIDC Trusted Publishing (>= 11.5.1)
+      - name: Verify release originates from protected master and matches package version
         run: |
-          node -e '
-            const { execSync } = require("child_process");
-            const v = execSync("npm --version", { encoding: "utf8" }).trim().split(".").map(Number);
-            const ok = v[0] > 11 || (v[0] === 11 && (v[1] > 5 || (v[1] === 5 && v[2] >= 1)));
-            if (!ok) execSync("npm install -g npm@^11.5.1", { stdio: "inherit" });
-          '
-          npm --version
+          set -euo pipefail
+          git fetch origin master
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "Error: Release commit $(git rev-parse HEAD) is not an ancestor of origin/master" >&2
+            exit 1
+          fi
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Error: Release tag '${GITHUB_REF_NAME}' does not match package.json version '${EXPECTED_TAG}'" >&2
+            exit 1
+          fi
 
-      - run: npm test
-      - run: npm pack --dry-run
+      - name: Run full test suite
+        run: npm test
 
-      - name: Publish package via npm OIDC Trusted Publishing
+      - name: Verify package tarball contents
+        run: npm pack --dry-run
+
+  publish:
+    name: Publish Package via OIDC
+    needs: verify
+    if: needs.verify.result == 'success' && github.event.release.draft == false && github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout verified release tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24 for npm Trusted Publishing
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Re-verify release ancestry and npm CLI version (>= 11.5.1)
+        run: |
+          set -euo pipefail
+          git fetch origin master
+          git merge-base --is-ancestor HEAD origin/master
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${GITHUB_REF_NAME}" != "v${PKG_VERSION}" ]; then
+            echo "Error: Release tag mismatch" >&2
+            exit 1
+          fi
+          NPM_VER=$(npm --version)
+          echo "Detected npm version: ${NPM_VER}"
+          if ! node -e "const [M,m,p]=process.argv[1].split('.').map(Number); if (M<11 || (M===11 && (m<5 || (m===5 && p<1)))) process.exit(1);" "${NPM_VER}"; then
+            npm install -g "npm@^11.5.1"
+            echo "Upgraded npm version: $(npm --version)"
+          fi
+
+      - name: Publish to npm with OIDC provenance
         run: npm publish --provenance --access public

@@ -12,8 +12,40 @@
 // Safety: quarantineSecrets NEVER writes files unless called with { apply: true }.
 // A dry-run is always returned so callers can show diffs and ask the user first.
 
-import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, lstatSync, realpathSync } from "node:fs";
 import { join, dirname, basename, extname, resolve, sep } from "node:path";
+
+function safeRealpath(p) {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+// Verify a target file (and its parent directory) stays inside project root
+// even after resolving symlinks, and never write through a symlink itself.
+function checkSafeTarget(root, relFile, { allowNew = false } = {}) {
+  const rootAbs = resolve(root);
+  const rootReal = safeRealpath(rootAbs);
+  const abs = resolve(rootAbs, relFile);
+  if (abs !== rootAbs && !abs.startsWith(rootAbs + sep)) {
+    return { ok: false, reason: "path outside project root" };
+  }
+  const exists = existsSync(abs);
+  let isLink = false;
+  try { isLink = lstatSync(abs).isSymbolicLink(); } catch {}
+  if (isLink) {
+    return { ok: false, reason: "symlink target outside or unsafe" };
+  }
+  if (!exists && !allowNew) {
+    return { ok: false, reason: "file no longer exists" };
+  }
+  const checkPath = exists ? abs : dirname(abs);
+  if (existsSync(checkPath)) {
+    const real = safeRealpath(checkPath);
+    if (real !== rootReal && !real.startsWith(rootReal + sep)) {
+      return { ok: false, reason: "symlink escapes project root" };
+    }
+  }
+  return { ok: true, abs };
+}
 
 // ── 1. Agent-readable warning ────────────────────────────────────────────────
 // Agents like Claude Code read project files. A clear warning file in the repo
@@ -21,7 +53,11 @@ import { join, dirname, basename, extname, resolve, sep } from "node:path";
 export function writeAgentWarning(root, findings) {
   const secretFindings = findings.filter((f) => f.scanner === "secrets");
   const execFindings = findings.filter((f) => f.scanner === "exec");
-  const warnPath = join(root, "ASTWARD-SECRETS.md");
+  const warnCheck = checkSafeTarget(root, "ASTWARD-SECRETS.md", { allowNew: true });
+  if (!warnCheck.ok) {
+    throw new Error(`Refusing to write ASTWARD-SECRETS.md: ${warnCheck.reason}`);
+  }
+  const warnPath = warnCheck.abs;
 
   if (secretFindings.length === 0 && execFindings.length === 0) {
     // no secrets: write an all-clear (or leave a benign note)
@@ -169,16 +205,12 @@ export function quarantineSecrets(root, findings, { apply = false } = {}) {
       continue;
     }
 
-    const rootAbs = resolve(root);
-    const abs = resolve(rootAbs, relFile);
-    if (abs !== rootAbs && !abs.startsWith(rootAbs + sep)) {
-      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "path outside project root" });
+    const safeTarget = checkSafeTarget(root, relFile);
+    if (!safeTarget.ok) {
+      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: safeTarget.reason });
       continue;
     }
-    if (!existsSync(abs)) {
-      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "file no longer exists" });
-      continue;
-    }
+    const abs = safeTarget.abs;
     let content;
     try { content = readFileSync(abs, "utf8"); } catch {
       for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "file could not be read" });
@@ -233,14 +265,18 @@ export function quarantineSecrets(root, findings, { apply = false } = {}) {
   }
 
   if (apply && envAdded.length) {
-    mkdirSync(dirname(envPath), { recursive: true });
-    const header = existsSync(envPath) ? "" : "# Secrets quarantined by Astward. Fill in the real values; keep this file gitignored.\n";
-    appendFileSync(envPath, header + envAdded.join("\n") + "\n");
+    const safeEnv = checkSafeTarget(root, ".env", { allowNew: true });
+    if (!safeEnv.ok) throw new Error(`Refusing to write .env: ${safeEnv.reason}`);
+    mkdirSync(dirname(safeEnv.abs), { recursive: true });
+    const header = existsSync(safeEnv.abs) ? "" : "# Secrets quarantined by Astward. Fill in the real values; keep this file gitignored.\n";
+    appendFileSync(safeEnv.abs, header + envAdded.join("\n") + "\n");
     // ensure .env is gitignored
-    const giPath = join(root, ".gitignore");
-    let gi = existsSync(giPath) ? readFileSync(giPath, "utf8") : "";
-    if (!/^\.env\s*$/m.test(gi)) {
-      appendFileSync(giPath, (gi.endsWith("\n") || gi === "" ? "" : "\n") + ".env\n");
+    const safeGi = checkSafeTarget(root, ".gitignore", { allowNew: true });
+    if (safeGi.ok) {
+      let gi = existsSync(safeGi.abs) ? readFileSync(safeGi.abs, "utf8") : "";
+      if (!/^\.env\s*$/m.test(gi)) {
+        appendFileSync(safeGi.abs, (gi.endsWith("\n") || gi === "" ? "" : "\n") + ".env\n");
+      }
     }
   }
 

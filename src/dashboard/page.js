@@ -483,6 +483,7 @@ async function renderSettings(){
     '<div class="field"><label>Blocked MCP Paths (comma-separated)</label><input id="sPaths" style="width:100%" value="'+esc((s.guard?.blockPaths||[]).join(", "))+'"/></div>'+
     '<div class="field"><label>Blocked MCP Tools (comma-separated)</label><input id="sTools" style="width:100%" value="'+esc((s.guard?.blockTools||[]).join(", "))+'"/></div>'+
     '<div class="field"><label>Slack / Discord Webhook URL</label><input id="sWh" style="width:100%" placeholder="https://hooks.slack.com/services/..." value="'+esc(s.alerts?.webhook||"")+'"/></div>'+
+    '<div class="field" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="sAllowLocal" '+(s.alerts?.allowLocal?"checked":"")+'/><label for="sAllowLocal" style="margin:0;text-transform:none;font-size:12px">Allow local / private LAN webhook destinations</label></div>'+
     '<div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" id="saveSet">💾 Save Policy</button><button class="btn" id="testWh">🔔 Test Webhook</button></div>'+
     '</div></div></div>';
 
@@ -501,7 +502,7 @@ async function renderSettings(){
       guard:{mode:document.getElementById("sGuard").value,
         blockPaths:document.getElementById("sPaths").value.split(",").map(x=>x.trim()).filter(Boolean),
         blockTools:document.getElementById("sTools").value.split(",").map(x=>x.trim()).filter(Boolean)},
-      alerts:{webhook:document.getElementById("sWh").value.trim()},
+      alerts:{webhook:document.getElementById("sWh").value.trim(),allowLocal:document.getElementById("sAllowLocal").checked},
     };
     const r=await fetch("/api/settings"+tok(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
     const j=await r.json();
@@ -509,7 +510,8 @@ async function renderSettings(){
   };
   document.getElementById("testWh").onclick=async()=>{
     const wh=document.getElementById("sWh").value.trim();
-    const r=await fetch("/api/test-webhook"+tok(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({webhook:wh})});
+    const allowLocal=document.getElementById("sAllowLocal").checked;
+    const r=await fetch("/api/test-webhook"+tok(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({webhook:wh,allowLocal})});
     const j=await r.json();
     toast(j.ok?"✓ Test alert delivered!":"Webhook failed: "+(j.error||"error"));
   };
