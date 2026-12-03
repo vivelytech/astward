@@ -8,6 +8,7 @@
 
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { join, posix } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -16,7 +17,7 @@ import { atomicWriteJSON } from "../lockstore.js";
 import { validateConfig } from "../schema.js";
 import { scanProject } from "../engine.js";
 import { quarantineSecrets, formatQuarantineDiff, writeAgentWarning } from "../protect.js";
-import { alertOnReport, sendTestWebhook } from "../alerts.js";
+import { alertOnReport, sendTestWebhook, validateWebhookUrl } from "../alerts.js";
 import { decodeBody } from "../proxy-common.js";
 import { isBgAlive } from "../runner.js";
 import { discoverMcpServers, flattenServers } from "../mcp/discover.js";
@@ -25,6 +26,13 @@ import { inspectOutbound, inspectInbound, logAudit, loadGuardPolicy } from "../m
 import { PAGE } from "./page.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+
+function tokensEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
 
 function readFeed(path) {
   if (!existsSync(path)) return [];
@@ -307,7 +315,7 @@ export function startDashboard(root = process.cwd(), portOverride) {
     if (authToken) {
       const queryToken = parsedUrl.searchParams.get("token");
       const headerToken = (req.headers.authorization || "").replace("Bearer ", "");
-      if (queryToken !== authToken && headerToken !== authToken) {
+      if (!tokensEqual(queryToken, authToken) && !tokensEqual(headerToken, authToken)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
         res.end("Unauthorized — add ?token=XXX to the URL or send Authorization: Bearer XXX");
         return;
@@ -438,10 +446,8 @@ export function startDashboard(root = process.cwd(), portOverride) {
         if (body.alerts && typeof body.alerts === "object") {
           const wh = body.alerts.webhook !== undefined ? String(body.alerts.webhook).trim() : (cur.alerts?.webhook || "");
           if (wh) {
-            const u = new URL(wh);
-            if (u.protocol !== "https:" && u.protocol !== "http:") {
-              throw new Error("webhook must be an http(s) URL");
-            }
+            const check = validateWebhookUrl(wh);
+            if (!check.ok) throw new Error(check.error);
           }
           cur.alerts = { ...(cur.alerts || DEFAULT_CONFIG.alerts), ...body.alerts, webhook: wh };
           if (body.alerts.enabled === undefined) cur.alerts.enabled = Boolean(wh);

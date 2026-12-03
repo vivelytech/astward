@@ -11,6 +11,7 @@ import { getTemplate } from "../src/ci.js";
 import { scanExecPatterns } from "../src/scanners/execpatterns.js";
 import { startDashboard } from "../src/dashboard/server.js";
 import { rewriteClaudeConfig } from "../src/mcp/rewrite.js";
+import { validateWebhookUrl } from "../src/alerts.js";
 
 function freshRoot() {
   const root = join(tmpdir(), "astward-misc-test-" + Math.random().toString(36).slice(2));
@@ -173,6 +174,10 @@ describe("dashboard server security & HTTP MCP proxy", () => {
       assert.equal(sarifRes.status, 200);
       const sarifJson = await sarifRes.json();
       assert.equal(sarifJson.version, "2.1.0");
+
+      assert.equal(validateWebhookUrl("http://169.254.169.254/latest").ok, false);
+      assert.equal(validateWebhookUrl("https://user:pass@hooks.slack.com/x").ok, false);
+      assert.equal(validateWebhookUrl("https://hooks.slack.com/services/T00/B00/XXX").ok, true);
     } finally {
       dashServer.close();
       mcpUpstream.close();

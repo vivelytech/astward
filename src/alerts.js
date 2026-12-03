@@ -23,12 +23,35 @@ function formatPayload(webhook, summary, details) {
   return JSON.stringify({ text, content: text });
 }
 
+const BLOCKED_META_HOSTS = new Set(["169.254.169.254", "metadata.google.internal", "0.0.0.0"]);
+
+// Validate webhook URLs consistently across settings, test pings, and live alerts.
+export function validateWebhookUrl(webhookUrl) {
+  let url;
+  try {
+    url = new URL(String(webhookUrl || "").trim());
+  } catch {
+    return { ok: false, error: "Invalid webhook URL" };
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { ok: false, error: "Webhook must use http:// or https://" };
+  }
+  if (url.username || url.password) {
+    return { ok: false, error: "Webhook URL must not contain embedded credentials" };
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (BLOCKED_META_HOSTS.has(host) || host.startsWith("169.254.") || host.startsWith("fe80:") || host.startsWith("fd00:ec2::254")) {
+    return { ok: false, error: "Blocked metadata host" };
+  }
+  return { ok: true, url };
+}
+
 export function sendAlert(config, { summary, details }) {
   const a = config.alerts;
   if (!a || !a.webhook) return;
-  let url;
-  try { url = new URL(a.webhook); } catch { return; }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return;
+  const check = validateWebhookUrl(a.webhook);
+  if (!check.ok) return;
+  const { url } = check;
   const body = formatPayload(a.webhook, summary, details);
   const reqFn = url.protocol === "http:" ? httpRequest : httpsRequest;
   const req = reqFn(
@@ -49,19 +72,12 @@ export function sendAlert(config, { summary, details }) {
 // Send a test ping and resolve with { ok, status, error } so the dashboard UI can report delivery.
 export function sendTestWebhook(webhookUrl) {
   return new Promise((resolve) => {
-    let url;
-    try { url = new URL(String(webhookUrl || "").trim()); } catch {
-      resolve({ ok: false, error: "Invalid webhook URL" });
+    const check = validateWebhookUrl(webhookUrl);
+    if (!check.ok) {
+      resolve({ ok: false, error: check.error });
       return;
     }
-    if (url.protocol !== "https:" && url.protocol !== "http:") {
-      resolve({ ok: false, error: "Webhook must use http:// or https://" });
-      return;
-    }
-    if (url.hostname === "169.254.169.254" || url.hostname === "metadata.google.internal") {
-      resolve({ ok: false, error: "Blocked metadata host" });
-      return;
-    }
+    const { url } = check;
     const body = formatPayload(webhookUrl, "test alert", "• Webhook connection verified from Astward dashboard.");
     const reqFn = url.protocol === "http:" ? httpRequest : httpsRequest;
     const req = reqFn(
