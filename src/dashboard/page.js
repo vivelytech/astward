@@ -348,10 +348,10 @@ function renderTriage(){
       rows+='<tr class="row-click" data-idx="'+idx+'">'+
         '<td><span class="tag t-'+esc(f.action)+'">'+esc(f.action)+'</span></td>'+
         '<td><code>'+esc(f.scanner)+'</code></td>'+
-        '<td class="mono">'+esc(f.file)+':'+(f.line||"-")+'</td>'+
+        '<td class="mono">'+esc(f.file)+':'+esc(f.line||"-")+'</td>'+
         '<td><code>'+esc(f.rule)+'</code></td>'+
         '<td>'+esc(f.description)+'</td>'+
-        '<td>'+conf+'</td></tr>';
+        '<td>'+esc(conf)+'</td></tr>';
       if(OPEN_ROW===idx){
         rows+='<tr class="detail-row"><td colspan="6">'+
           '<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between">'+
@@ -416,7 +416,7 @@ function renderLive(){
   const el=document.getElementById("panel-live");const evs=DATA.live.filter(e=>inRange(e.ts));
   if(!evs.length){el.innerHTML=emptyBox("⚡","No file activity in range","Save a file while Astward watcher is running.");return;}
   let rows="";for(const e of evs){const tag='<span class="tag t-'+esc(e.status)+'">'+esc(e.status)+'</span>';
-    if(e.findings&&e.findings.length){for(const f of e.findings)rows+=row(fmtTime(e.ts),tag,'<span class="mono">'+esc(e.file)+'</span>:'+f.line,'<code>'+esc(f.rule)+'</code>',esc(f.description));}
+    if(e.findings&&e.findings.length){for(const f of e.findings)rows+=row(fmtTime(e.ts),tag,'<span class="mono">'+esc(e.file)+'</span>:'+esc(f.line||"-"),'<code>'+esc(f.rule)+'</code>',esc(f.description));}
     else rows+=row(fmtTime(e.ts),tag,'<span class="mono">'+esc(e.file)+'</span>',"—","Clean");}
   el.innerHTML=tableCard("Live file watcher feed",["Time","Status","File","Rule","Detail"],rows);
 }
@@ -426,7 +426,7 @@ function renderScans(){
   if(!runs.length){el.innerHTML=emptyBox("📜","No scans in range","Click Scan Now above or run <code>astward scan</code>.");return;}
   let html="";for(const run of runs){let rows="";
     if(!run.findings.length)rows='<tr><td colspan="5" class="empty" style="padding:18px">Clean ✓</td></tr>';
-    for(const f of run.findings)rows+=row("",'<span class="tag t-'+esc(f.action)+'">'+esc(f.action)+'</span>','<span class="mono">'+esc(f.file)+'</span>:'+(f.line||"-"),'<code>'+esc(f.rule)+'</code>',esc(f.description));
+    for(const f of run.findings)rows+=row("",'<span class="tag t-'+esc(f.action)+'">'+esc(f.action)+'</span>','<span class="mono">'+esc(f.file)+'</span>:'+esc(f.line||"-"),'<code>'+esc(f.rule)+'</code>',esc(f.description));
     html+=tableCard(new Date(run.startedAt).toLocaleString()+" — "+run.counts.total+" findings · "+run.counts.blocked+" blocked",["","Action","File","Rule","Detail"],rows);}
   el.innerHTML=html;
 }
@@ -483,6 +483,7 @@ async function renderSettings(){
     '<div class="field"><label>Blocked MCP Paths (comma-separated)</label><input id="sPaths" style="width:100%" value="'+esc((s.guard?.blockPaths||[]).join(", "))+'"/></div>'+
     '<div class="field"><label>Blocked MCP Tools (comma-separated)</label><input id="sTools" style="width:100%" value="'+esc((s.guard?.blockTools||[]).join(", "))+'"/></div>'+
     '<div class="field"><label>Slack / Discord Webhook URL</label><input id="sWh" style="width:100%" placeholder="https://hooks.slack.com/services/..." value="'+esc(s.alerts?.webhook||"")+'"/></div>'+
+    '<div class="field" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="sAllowLocal" '+(s.alerts?.allowLocal?"checked":"")+'/><label for="sAllowLocal" style="margin:0;text-transform:none;font-size:12px">Allow local / private LAN webhook destinations</label></div>'+
     '<div style="display:flex;gap:8px;margin-top:14px"><button class="btn primary" id="saveSet">💾 Save Policy</button><button class="btn" id="testWh">🔔 Test Webhook</button></div>'+
     '</div></div></div>';
 
@@ -501,7 +502,7 @@ async function renderSettings(){
       guard:{mode:document.getElementById("sGuard").value,
         blockPaths:document.getElementById("sPaths").value.split(",").map(x=>x.trim()).filter(Boolean),
         blockTools:document.getElementById("sTools").value.split(",").map(x=>x.trim()).filter(Boolean)},
-      alerts:{webhook:document.getElementById("sWh").value.trim()},
+      alerts:{webhook:document.getElementById("sWh").value.trim(),allowLocal:document.getElementById("sAllowLocal").checked},
     };
     const r=await fetch("/api/settings"+tok(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
     const j=await r.json();
@@ -509,7 +510,8 @@ async function renderSettings(){
   };
   document.getElementById("testWh").onclick=async()=>{
     const wh=document.getElementById("sWh").value.trim();
-    const r=await fetch("/api/test-webhook"+tok(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({webhook:wh})});
+    const allowLocal=document.getElementById("sAllowLocal").checked;
+    const r=await fetch("/api/test-webhook"+tok(),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({webhook:wh,allowLocal})});
     const j=await r.json();
     toast(j.ok?"✓ Test alert delivered!":"Webhook failed: "+(j.error||"error"));
   };

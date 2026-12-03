@@ -11,6 +11,7 @@ import { getTemplate } from "../src/ci.js";
 import { scanExecPatterns } from "../src/scanners/execpatterns.js";
 import { startDashboard } from "../src/dashboard/server.js";
 import { rewriteClaudeConfig } from "../src/mcp/rewrite.js";
+import { validateWebhookUrl } from "../src/alerts.js";
 
 function freshRoot() {
   const root = join(tmpdir(), "astward-misc-test-" + Math.random().toString(36).slice(2));
@@ -173,10 +174,230 @@ describe("dashboard server security & HTTP MCP proxy", () => {
       assert.equal(sarifRes.status, 200);
       const sarifJson = await sarifRes.json();
       assert.equal(sarifJson.version, "2.1.0");
+
+      assert.equal(validateWebhookUrl("http://169.254.169.254/latest").ok, false);
+      assert.equal(validateWebhookUrl("https://user:pass@hooks.slack.com/x").ok, false);
+      assert.equal(validateWebhookUrl("https://hooks.slack.com/services/T00/B00/XXX").ok, true);
     } finally {
       dashServer.close();
       mcpUpstream.close();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+
+const hardFs = await import("node:fs");
+const hardOs = await import("node:os");
+const hardPath = await import("node:path");
+const hardHttp = await import("node:http");
+const hardTest = await import("node:test");
+const hardAssert = (await import("node:assert/strict")).default;
+const hardAlerts = await import("../src/alerts.js");
+const hardSchema = await import("../src/schema.js");
+const hardConfig = await import("../src/config.js");
+const hardDashboard = await import("../src/dashboard/server.js");
+
+function rawHttpRequest({ port, path, method = "GET", headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = hardHttp.request(
+      { hostname: "127.0.0.1", port, path, method, headers },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+hardTest.describe("webhook SSRF, DNS rebinding & IPv6 mapping hardening", () => {
+  hardTest.it("blocks private/loopback/metadata IPs including dotted and hex IPv4-mapped IPv6", () => {
+    for (const ip of [
+      "0.0.0.0",
+      "127.0.0.1",
+      "10.0.0.1",
+      "172.16.0.1",
+      "192.168.1.10",
+      "100.64.0.1",
+      "169.254.169.254",
+      "224.0.0.1",
+      "::",
+      "::1",
+      "fe80::1",
+      "fd00:ec2::254",
+      "fc00::1",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:169.254.169.254",
+      "::ffff:a9fe:a9fe",
+      "::ffff:0a00:0001",
+    ]) {
+      hardAssert.equal(hardAlerts.isBlockedIp(ip, { allowLocal: false }), true, `expected ${ip} blocked`);
+    }
+
+    hardAssert.equal(hardAlerts.isBlockedIp("93.184.216.34", { allowLocal: false }), false);
+    hardAssert.equal(hardAlerts.isBlockedIp("127.0.0.1", { allowLocal: true }), false);
+    hardAssert.equal(hardAlerts.isBlockedIp("::ffff:127.0.0.1", { allowLocal: true }), false);
+    hardAssert.equal(hardAlerts.isBlockedIp("::ffff:7f00:1", { allowLocal: true }), false);
+    // Cloud metadata & link-local remain blocked even with allowLocal: true
+    hardAssert.equal(hardAlerts.isBlockedIp("169.254.169.254", { allowLocal: true }), true);
+    hardAssert.equal(hardAlerts.isBlockedIp("::ffff:a9fe:a9fe", { allowLocal: true }), true);
+    hardAssert.equal(hardAlerts.isBlockedIp("fe80::1", { allowLocal: true }), true);
+    hardAssert.equal(hardAlerts.isBlockedIp("0.0.0.0", { allowLocal: true }), true);
+  });
+
+  hardTest.it("createSafeLookup blocks DNS rebinding in single and all-record modes", async () => {
+    const callLookup = (lookupFn, opts) =>
+      new Promise((resolve) => {
+        lookupFn("rebind.example", opts, (err, addr, fam) => resolve({ err, addr, fam }));
+      });
+
+    const rebinder = (records) => (_host, opts, cb) => {
+      if (opts && opts.all) cb(null, records);
+      else cb(null, records[0].address, records[0].family);
+    };
+
+    const denyLookup = hardAlerts.createSafeLookup({
+      allowLocal: false,
+      resolver: rebinder([
+        { address: "93.184.216.34", family: 4 },
+        { address: "::ffff:7f00:1", family: 6 },
+      ]),
+    });
+    const allRes = await callLookup(denyLookup, { all: true });
+    hardAssert.ok(allRes.err, "expected DNS rebind list containing ::ffff:7f00:1 to fail");
+
+    const singleLoopback = hardAlerts.createSafeLookup({
+      allowLocal: false,
+      resolver: rebinder([{ address: "::ffff:127.0.0.1", family: 6 }]),
+    });
+    const singleRes = await callLookup(singleLoopback, {});
+    hardAssert.ok(singleRes.err, "expected single ::ffff:127.0.0.1 lookup to fail");
+
+    const localAllowed = hardAlerts.createSafeLookup({
+      allowLocal: true,
+      resolver: rebinder([{ address: "::ffff:7f00:1", family: 6 }]),
+    });
+    const okLocal = await callLookup(localAllowed, {});
+    hardAssert.equal(okLocal.err, null);
+    hardAssert.equal(okLocal.addr, "::ffff:7f00:1");
+
+    const metadataEvenLocal = hardAlerts.createSafeLookup({
+      allowLocal: true,
+      resolver: rebinder([{ address: "::ffff:a9fe:a9fe", family: 6 }]),
+    });
+    const metaRes = await callLookup(metadataEvenLocal, {});
+    hardAssert.ok(metaRes.err, "cloud metadata must remain blocked even with allowLocal: true");
+  });
+
+  hardTest.it("validateWebhookUrl and validateConfig enforce alerts.allowLocal rules", () => {
+    hardAssert.equal(hardAlerts.validateWebhookUrl("http://127.0.0.1:8080/hook").ok, false);
+    hardAssert.equal(
+      hardAlerts.validateWebhookUrl("http://127.0.0.1:8080/hook", { allowLocal: true }).ok,
+      true
+    );
+    hardAssert.equal(
+      hardAlerts.validateWebhookUrl("http://169.254.169.254/latest", { allowLocal: true }).ok,
+      false
+    );
+
+    hardAssert.deepEqual(hardSchema.validateConfig(null), ["config: expected a JSON object"]);
+    hardAssert.ok(hardSchema.validateConfig({ alerts: { allowLocal: "yes" } }).length > 0);
+    hardAssert.deepEqual(hardSchema.validateConfig({ alerts: { allowLocal: true, enabled: false } }), []);
+  });
+});
+
+hardTest.describe("dashboard Host, CSRF, and API input validation", () => {
+  hardTest.it("rejects DNS-rebinding Host headers, cross-site requests, and invalid payloads", async () => {
+    const root = hardFs.mkdtempSync(hardPath.join(hardOs.tmpdir(), "astward-dash-hard-"));
+    const cfg = hardConfig.ensureDashboardToken(root);
+    const token = cfg.dashboard.token;
+    const dashPort = 18940 + Math.floor(Math.random() * 500);
+    const server = hardDashboard.startDashboard(root, dashPort);
+    await new Promise((r) => server.once("listening", r));
+
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    try {
+      // 1. Host header DNS rebinding guard
+      const badHost = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/data",
+        headers: { Host: "evil.attacker.com", Authorization: `Bearer ${token}` },
+      });
+      hardAssert.equal(badHost.status, 403);
+
+      // 2. Cross-site Sec-Fetch-Site CSRF guard
+      const crossSite = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/scan",
+        method: "POST",
+        headers: { ...authHeaders, "Sec-Fetch-Site": "cross-site" },
+        body: "{}",
+      });
+      hardAssert.equal(crossSite.status, 403);
+
+      // 3. /api/quarantine rejects non-boolean apply
+      const badQuarantine = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/quarantine",
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ apply: "yes" }),
+      });
+      hardAssert.equal(badQuarantine.status, 400);
+
+      // 4. /api/ignore rejects invalid/prototype-polluting action
+      const badIgnore = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/ignore",
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ action: "__proto__", value: "foo" }),
+      });
+      hardAssert.equal(badIgnore.status, 400);
+
+      // 5. /api/settings validates alerts.allowLocal and persists valid config
+      const badSettings = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/settings",
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ alerts: { allowLocal: "not-a-bool" } }),
+      });
+      hardAssert.equal(badSettings.status, 400);
+
+      const goodSettings = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/settings",
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ alerts: { allowLocal: true } }),
+      });
+      hardAssert.equal(goodSettings.status, 200);
+
+      // 6. /api/test-webhook enforces SSRF unless allowLocal is explicitly enabled
+      const ssrfBlocked = await rawHttpRequest({
+        port: dashPort,
+        path: "/api/test-webhook",
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ webhook: "http://127.0.0.1:9/hook", allowLocal: false }),
+      });
+      hardAssert.equal(ssrfBlocked.status, 400);
+      hardAssert.match(JSON.parse(ssrfBlocked.text).error, /private|loopback|allowLocal/i);
+    } finally {
+      await new Promise((r) => server.close(r));
+      hardFs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

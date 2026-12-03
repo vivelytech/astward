@@ -8,6 +8,7 @@
 
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { join, posix } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -16,7 +17,7 @@ import { atomicWriteJSON } from "../lockstore.js";
 import { validateConfig } from "../schema.js";
 import { scanProject } from "../engine.js";
 import { quarantineSecrets, formatQuarantineDiff, writeAgentWarning } from "../protect.js";
-import { alertOnReport, sendTestWebhook } from "../alerts.js";
+import { alertOnReport, sendTestWebhook, validateWebhookUrl } from "../alerts.js";
 import { decodeBody } from "../proxy-common.js";
 import { isBgAlive } from "../runner.js";
 import { discoverMcpServers, flattenServers } from "../mcp/discover.js";
@@ -25,6 +26,13 @@ import { inspectOutbound, inspectInbound, logAudit, loadGuardPolicy } from "../m
 import { PAGE } from "./page.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+
+function tokensEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
 
 function readFeed(path) {
   if (!existsSync(path)) return [];
@@ -287,7 +295,24 @@ export function startDashboard(root = process.cwd(), portOverride) {
 
     const urlPath = parsedUrl.pathname;
 
-    // CSRF guard: block cross-origin browser POSTs from external websites
+    // Host-header DNS rebinding guard: only accept localhost / 127.0.0.1
+    if (req.headers.host) {
+      const h = String(req.headers.host).toLowerCase();
+      const allowedHosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`, "localhost", "127.0.0.1"]);
+      if (!allowedHosts.has(h)) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("Forbidden host");
+        return;
+      }
+    }
+
+    // Cross-site / CSRF guard: block external Origin on mutations and cross-site Fetch metadata
+    const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+    if (fetchSite === "cross-site" && (urlPath.startsWith("/api/") || urlPath.startsWith("/mcp/"))) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden cross-site request");
+      return;
+    }
     if (req.method !== "GET" && req.method !== "HEAD" && req.headers.origin) {
       const allowedOrigins = new Set([`http://localhost:${port}`, `http://127.0.0.1:${port}`]);
       if (!allowedOrigins.has(req.headers.origin)) {
@@ -307,7 +332,7 @@ export function startDashboard(root = process.cwd(), portOverride) {
     if (authToken) {
       const queryToken = parsedUrl.searchParams.get("token");
       const headerToken = (req.headers.authorization || "").replace("Bearer ", "");
-      if (queryToken !== authToken && headerToken !== authToken) {
+      if (!tokensEqual(queryToken, authToken) && !tokensEqual(headerToken, authToken)) {
         res.writeHead(401, { "Content-Type": "text/plain" });
         res.end("Unauthorized — add ?token=XXX to the URL or send Authorization: Bearer XXX");
         return;
@@ -348,9 +373,14 @@ export function startDashboard(root = process.cwd(), portOverride) {
       try {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8") || "{}");
-        const list = Array.isArray(body.findings) ? body.findings : (body.finding ? [body.finding] : []);
+        const rawList = Array.isArray(body.findings) ? body.findings : (body.finding ? [body.finding] : []);
+        const list = rawList.filter((f) =>
+          f && typeof f === "object" && !Array.isArray(f) &&
+          typeof f.file === "string" && f.file.length > 0 &&
+          Number.isInteger(f.line) && f.line > 0
+        );
         if (!list.length) {
-          sendJson(res, 400, { ok: false, error: "No finding provided" });
+          sendJson(res, 400, { ok: false, error: "Valid finding with file and line is required" });
           return;
         }
         const result = quarantineSecrets(root, list, { apply: Boolean(body.apply) });
@@ -373,22 +403,28 @@ export function startDashboard(root = process.cwd(), portOverride) {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8") || "{}");
         const cur = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : JSON.parse(JSON.stringify(DEFAULT_CONFIG));
-        if (body.type === "disable-rule" && body.rule) {
-          if (body.rule === "__proto__" || body.rule === "constructor" || body.rule === "prototype") {
+        if (body.type === "disable-rule" && typeof body.rule === "string" && body.rule.trim()) {
+          const rule = body.rule.trim();
+          if (rule === "__proto__" || rule === "constructor" || rule === "prototype") {
             sendJson(res, 400, { ok: false, error: "invalid rule name" });
             return;
           }
           cur.ruleOverrides = cur.ruleOverrides || {};
-          cur.ruleOverrides[body.rule] = { ...(cur.ruleOverrides[body.rule] || {}), enabled: false };
-        } else if (body.rule || body.file) {
+          cur.ruleOverrides[rule] = { ...(cur.ruleOverrides[rule] || {}), enabled: false };
+        } else if ((typeof body.rule === "string" && body.rule.trim()) || (typeof body.file === "string" && body.file.trim())) {
           cur.ignore = Array.isArray(cur.ignore) ? cur.ignore : [];
           const entry = {};
-          if (body.rule) entry.rule = body.rule;
-          if (body.file) entry.path = body.file;
+          if (typeof body.rule === "string" && body.rule.trim()) entry.rule = body.rule.trim();
+          if (typeof body.file === "string" && body.file.trim()) entry.path = body.file.trim();
           const dup = cur.ignore.some((x) => x && x.rule === entry.rule && x.path === entry.path);
           if (!dup) cur.ignore.push(entry);
         } else {
           sendJson(res, 400, { ok: false, error: "rule or file required" });
+          return;
+        }
+        const errs = validateConfig(cur);
+        if (errs.length) {
+          sendJson(res, 400, { ok: false, error: errs[0] });
           return;
         }
         atomicWriteJSON(cfgPath, cur);
@@ -423,28 +459,52 @@ export function startDashboard(root = process.cwd(), portOverride) {
         const cur = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : JSON.parse(JSON.stringify(DEFAULT_CONFIG));
 
         if (body.mode !== undefined) cur.mode = body.mode;
-        if (body.scanners && typeof body.scanners === "object") {
-          cur.scanners = { ...(cur.scanners || DEFAULT_CONFIG.scanners), ...body.scanners };
-        }
-        if (body.proxy && typeof body.proxy === "object") {
-          cur.proxy = { ...(cur.proxy || DEFAULT_CONFIG.proxy), ...body.proxy };
-        }
-        if (body.guard && typeof body.guard === "object") {
-          cur.guard = { ...(cur.guard || DEFAULT_CONFIG.guard), ...body.guard };
-        }
-        if (body.features && typeof body.features === "object") {
-          cur.features = { ...(cur.features || DEFAULT_CONFIG.features), ...body.features };
-        }
-        if (body.alerts && typeof body.alerts === "object") {
-          const wh = body.alerts.webhook !== undefined ? String(body.alerts.webhook).trim() : (cur.alerts?.webhook || "");
-          if (wh) {
-            const u = new URL(wh);
-            if (u.protocol !== "https:" && u.protocol !== "http:") {
-              throw new Error("webhook must be an http(s) URL");
-            }
+        if (body.scanners && typeof body.scanners === "object" && !Array.isArray(body.scanners)) {
+          const s = {};
+          for (const k of ["secrets", "exec", "vulns", "code", "minConfidence"]) {
+            if (body.scanners[k] !== undefined) s[k] = body.scanners[k];
           }
-          cur.alerts = { ...(cur.alerts || DEFAULT_CONFIG.alerts), ...body.alerts, webhook: wh };
-          if (body.alerts.enabled === undefined) cur.alerts.enabled = Boolean(wh);
+          cur.scanners = { ...(cur.scanners || DEFAULT_CONFIG.scanners), ...s };
+        }
+        if (body.proxy && typeof body.proxy === "object" && !Array.isArray(body.proxy)) {
+          const p = {};
+          if (body.proxy.mode !== undefined) p.mode = body.proxy.mode;
+          cur.proxy = { ...(cur.proxy || DEFAULT_CONFIG.proxy), ...p };
+        }
+        if (body.guard && typeof body.guard === "object" && !Array.isArray(body.guard)) {
+          const g = {};
+          for (const k of ["mode", "blockPaths", "blockTools", "redactSecrets", "scanInjection"]) {
+            if (body.guard[k] !== undefined) g[k] = body.guard[k];
+          }
+          cur.guard = { ...(cur.guard || DEFAULT_CONFIG.guard), ...g };
+        }
+        if (body.features && typeof body.features === "object" && !Array.isArray(body.features)) {
+          const f = {};
+          for (const k of ["scan", "watch", "hooks", "proxy", "dashboard", "alerts"]) {
+            if (body.features[k] !== undefined) f[k] = body.features[k];
+          }
+          cur.features = { ...(cur.features || DEFAULT_CONFIG.features), ...f };
+        }
+        if (body.alerts && typeof body.alerts === "object" && !Array.isArray(body.alerts)) {
+          if (body.alerts.webhook !== undefined && typeof body.alerts.webhook !== "string") {
+            throw new Error("alerts.webhook must be a string");
+          }
+          if (body.alerts.allowLocal !== undefined && typeof body.alerts.allowLocal !== "boolean") {
+            throw new Error("alerts.allowLocal must be a boolean");
+          }
+          if (body.alerts.enabled !== undefined && typeof body.alerts.enabled !== "boolean") {
+            throw new Error("alerts.enabled must be a boolean");
+          }
+          const wh = body.alerts.webhook !== undefined ? body.alerts.webhook.trim() : (cur.alerts?.webhook || "");
+          const allowLocal = body.alerts.allowLocal !== undefined ? body.alerts.allowLocal : Boolean(cur.alerts?.allowLocal);
+          if (wh) {
+            const check = validateWebhookUrl(wh, { allowLocal });
+            if (!check.ok) throw new Error(check.error);
+          }
+          const nextAlerts = { ...(cur.alerts || DEFAULT_CONFIG.alerts), webhook: wh, allowLocal };
+          if (body.alerts.on !== undefined) nextAlerts.on = body.alerts.on;
+          nextAlerts.enabled = body.alerts.enabled !== undefined ? body.alerts.enabled : Boolean(wh);
+          cur.alerts = nextAlerts;
         }
 
         const errors = validateConfig(cur);
@@ -465,7 +525,18 @@ export function startDashboard(root = process.cwd(), portOverride) {
       try {
         const raw = await readRequestBody(req);
         const body = JSON.parse(raw.toString("utf8") || "{}");
-        const result = await sendTestWebhook(body.webhook || loadConfig(root).alerts?.webhook);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new Error("invalid request body");
+        }
+        if (body.webhook !== undefined && typeof body.webhook !== "string") {
+          throw new Error("webhook must be a string");
+        }
+        if (body.allowLocal !== undefined && typeof body.allowLocal !== "boolean") {
+          throw new Error("allowLocal must be a boolean");
+        }
+        const curCfg = loadConfig(root);
+        const allowLocal = body.allowLocal !== undefined ? body.allowLocal : Boolean(curCfg.alerts?.allowLocal);
+        const result = await sendTestWebhook(body.webhook || curCfg.alerts?.webhook, { allowLocal });
         sendJson(res, result.ok ? 200 : 400, result);
       } catch (e) {
         sendJson(res, 400, { ok: false, error: e.message });

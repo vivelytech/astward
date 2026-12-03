@@ -71,3 +71,95 @@ describe("quarantineSecrets", () => {
     rmSync(root, { recursive: true, force: true });
   });
 });
+
+
+const symFs = await import("node:fs");
+const symOs = await import("node:os");
+const symPath = await import("node:path");
+const symTestMod = await import("node:test");
+const symAssertMod = (await import("node:assert/strict")).default;
+const symProtect = await import("../src/protect.js");
+const symSecrets = await import("../src/scanners/secrets.js");
+
+symTestMod.describe("protect symlink root-escape regression", () => {
+  symTestMod.it("rejects symlinked source files escaping project root", () => {
+    const base = symFs.mkdtempSync(symPath.join(symOs.tmpdir(), "astward-sym-"));
+    const root = symPath.join(base, "proj");
+    const outside = symPath.join(base, "outside");
+    symFs.mkdirSync(root, { recursive: true });
+    symFs.mkdirSync(outside, { recursive: true });
+
+    const outsideSecretFile = symPath.join(outside, "leak.js");
+    const original = 'const API_KEY = "sk-test1234567890abcdefghijklmnop";\n';
+    symFs.writeFileSync(outsideSecretFile, original);
+    symFs.symlinkSync(outsideSecretFile, symPath.join(root, "leak.js"));
+
+    try {
+      const findings = symSecrets.scanText(original, "leak.js");
+      const res = symProtect.quarantineSecrets(root, findings, { apply: true });
+      symAssertMod.equal(res.changes.length, 0);
+      symAssertMod.equal(symFs.readFileSync(outsideSecretFile, "utf8"), original);
+      symAssertMod.ok(res.skipped.some((s) => s.reason.includes("symlink")));
+    } finally {
+      symFs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  symTestMod.it("rejects files reached through a symlinked parent directory escaping root", () => {
+    const base = symFs.mkdtempSync(symPath.join(symOs.tmpdir(), "astward-symdir-"));
+    const root = symPath.join(base, "proj");
+    const outsideDir = symPath.join(base, "outsideDir");
+    symFs.mkdirSync(root, { recursive: true });
+    symFs.mkdirSync(outsideDir, { recursive: true });
+
+    const outsideApp = symPath.join(outsideDir, "app.js");
+    const original = 'const API_KEY = "sk-test1234567890abcdefghijklmnop";\n';
+    symFs.writeFileSync(outsideApp, original);
+    symFs.symlinkSync(outsideDir, symPath.join(root, "sub"));
+
+    try {
+      const findings = symSecrets.scanText(original, "sub/app.js");
+      const res = symProtect.quarantineSecrets(root, findings, { apply: true });
+      symAssertMod.equal(res.changes.length, 0);
+      symAssertMod.equal(symFs.readFileSync(outsideApp, "utf8"), original);
+      symAssertMod.ok(res.skipped.length > 0);
+    } finally {
+      symFs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  symTestMod.it("refuses symlinked .env, .gitignore, and ASTWARD-SECRETS.md targets", () => {
+    const base = symFs.mkdtempSync(symPath.join(symOs.tmpdir(), "astward-symmeta-"));
+    const root = symPath.join(base, "proj");
+    const outside = symPath.join(base, "outside");
+    symFs.mkdirSync(root, { recursive: true });
+    symFs.mkdirSync(outside, { recursive: true });
+
+    const outEnv = symPath.join(outside, "env");
+    const outWarn = symPath.join(outside, "warn.md");
+    symFs.writeFileSync(outEnv, "KEEP=1\n");
+    symFs.writeFileSync(outWarn, "DO_NOT_OVERWRITE\n");
+    symFs.symlinkSync(outEnv, symPath.join(root, ".env"));
+    symFs.symlinkSync(outWarn, symPath.join(root, "ASTWARD-SECRETS.md"));
+
+    const srcContent = 'const API_KEY = "sk-test1234567890abcdefghijklmnop";\n';
+    symFs.writeFileSync(symPath.join(root, "app.js"), srcContent);
+
+    try {
+      const findings = symSecrets.scanText(srcContent, "app.js");
+      symAssertMod.throws(
+        () => symProtect.writeAgentWarning(root, findings),
+        /symlink|outside|unsafe/i
+      );
+      symAssertMod.equal(symFs.readFileSync(outWarn, "utf8"), "DO_NOT_OVERWRITE\n");
+
+      symAssertMod.throws(
+        () => symProtect.quarantineSecrets(root, findings, { apply: true }),
+        /Refusing to write \.env/i
+      );
+      symAssertMod.equal(symFs.readFileSync(outEnv, "utf8"), "KEEP=1\n");
+    } finally {
+      symFs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});

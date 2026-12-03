@@ -153,5 +153,14 @@ export function validateConfig(cfg) {
     }
   }
 
+  if (cfg.alerts !== undefined && cfg.alerts && typeof cfg.alerts === "object") {
+    if (cfg.alerts.allowLocal !== undefined && typeof cfg.alerts.allowLocal !== "boolean") {
+      errors.push(`alerts.allowLocal: expected boolean, got ${cfg.alerts.allowLocal}`);
+    }
+    if (cfg.alerts.enabled !== undefined && typeof cfg.alerts.enabled !== "boolean") {
+      errors.push(`alerts.enabled: expected boolean, got ${cfg.alerts.enabled}`);
+    }
+  }
+
   return errors;
 }

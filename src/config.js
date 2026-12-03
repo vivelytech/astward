@@ -78,6 +78,7 @@ export const DEFAULT_CONFIG = {
   alerts: {
     enabled: false,
     webhook: "", // Slack/Discord/generic incoming webhook URL
+    allowLocal: false, // set true only to allow localhost / private LAN webhook destinations
     on: ["block"], // which actions trigger an alert: ["block"] or ["block","warn"]
   },
 

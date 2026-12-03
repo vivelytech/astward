@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/vivelytech/astward/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-emerald.svg" /></a>
+  <a href="https://github.com/vivelytech/astward/blob/master/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-emerald.svg" /></a>
   <img alt="Node.js" src="https://img.shields.io/badge/Node.js-%3E%3D18-teal.svg" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-teal" />
   <img alt="Status" src="https://img.shields.io/badge/status-stable-emerald" />
