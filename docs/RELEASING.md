@@ -12,7 +12,7 @@ Once npm account access (`vively2025`) is restored, configure the Trusted Publis
 
 1. Open **npmjs.com** -> Package **`@vivelytech/astward`** -> **Settings** -> **Trusted Publisher** -> **GitHub Actions**.
 2. Fill in the exact values:
-   - **Organization or user:** `vivelyconnect`
+   - **Organization or user:** `vivelytech`
    - **Repository:** `astward`
    - **Workflow filename:** `publish.yml` *(filename only — must match `.github/workflows/publish.yml`)*
    - **Environment name:** *(leave blank)*
@@ -29,10 +29,10 @@ Once npm account access (`vively2025`) is restored, configure the Trusted Publis
 
 Keep the existing branch protection ruleset (`#20663292`) unchanged. Create a **separate** Tag Ruleset for `refs/tags/v*` so only repository administrators / authorized release actors can create, update, or delete release version tags.
 
-> **Note:** GitHub Repository Rulesets require either a **Public** repository or **GitHub Pro/Team/Enterprise**.
+> **Note:** GitHub Repository Rulesets require either a **Public** repository or **GitHub Pro/Team/Enterprise**. (`vivelytech/astward` is Public, so both the Web UI and REST API are available.)
 
 ### Manual Setup (GitHub Web UI)
-1. Go to **GitHub** -> `vivelyconnect/astward` -> **Settings** -> **Rules** -> **Rulesets** -> **New ruleset** -> **New tag ruleset**.
+1. Go to **GitHub** -> `vivelytech/astward` -> **Settings** -> **Rules** -> **Rulesets** -> **New ruleset** -> **New tag ruleset**.
 2. **Ruleset Name:** `Protect Release Tags (v*)`
 3. **Enforcement status:** `Active`
 4. **Bypass list:** Add **Repository admin** (or the specific release maintainer role). Do **not** add general write collaborators.
@@ -44,9 +44,9 @@ Keep the existing branch protection ruleset (`#20663292`) unchanged. Create a **
    - **Block force pushes**
 7. Click **Create**.
 
-### Equivalent REST API Payload (when repo is public or GitHub Pro is active)
+### Equivalent REST API Payload
 ```bash
-gh api --method POST repos/vivelyconnect/astward/rulesets \
+gh api --method POST repos/vivelytech/astward/rulesets \
   --input - <<'EOF'
 {
   "name": "Protect Release Tags (v*)",
