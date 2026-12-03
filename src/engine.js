@@ -263,17 +263,28 @@ export function scanProject(root = process.cwd(), { files = null, onProgress = n
   return report;
 }
 
+function isExcludedRelPath(rel, gitignorePatterns) {
+  const parts = rel.replace(/\\/g, "/").split("/");
+  if (parts.some((p) => SKIP_DIRS.has(p))) return true;
+  if (gitignorePatterns.length && isGitignored(rel, gitignorePatterns)) return true;
+  return false;
+}
+
 // Scan only git-staged file contents (`git show :file`) so unstaged dirty
 // files in the working tree don't falsely block or slip past a commit.
 export function scanStaged(root = process.cwd()) {
   const config = loadConfig(root);
   const startedAt = new Date().toISOString();
-  const stagedOut = execFileSync("git", ["diff", "--cached", "--name-only", "--diff-filter=ACMRT"], {
+  const gitignorePatterns = loadGitignore(root);
+  const stagedOut = execFileSync("git", ["-c", "core.quotePath=false", "diff", "--cached", "--name-only", "--relative", "-z", "--diff-filter=ACMRT"], {
     cwd: root,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
   });
-  const relFiles = stagedOut.trim().split("\n").filter(Boolean).filter((f) => isScannableFile(basename(f)));
+  const relFiles = stagedOut
+    .split("\0")
+    .filter(Boolean)
+    .filter((f) => isScannableFile(basename(f)) && !isExcludedRelPath(f, gitignorePatterns));
   const so = scannerOpts(config);
   let findings = [];
 
@@ -299,7 +310,7 @@ export function scanStaged(root = process.cwd()) {
   const blocked = findings.filter((f) => f.action === "block");
   const warnings = findings.filter((f) => f.action === "warn");
 
-  const report = {
+  return {
     startedAt,
     finishedAt: new Date().toISOString(),
     root,
@@ -307,8 +318,6 @@ export function scanStaged(root = process.cwd()) {
     counts: { total: findings.length, blocked: blocked.length, warnings: warnings.length },
     findings,
   };
-  writeLog(root, config, report);
-  return report;
 }
 
 // Scan recent git commit history (added lines only) so secrets committed and
@@ -316,8 +325,9 @@ export function scanStaged(root = process.cwd()) {
 export function scanHistory(root = process.cwd(), { limit = 20 } = {}) {
   const config = loadConfig(root);
   const startedAt = new Date().toISOString();
+  const gitignorePatterns = loadGitignore(root);
   const n = Math.max(1, Math.min(200, Number(limit) || 20));
-  const diffText = execFileSync("git", ["log", `-n`, String(n), "-p", "--no-color", "--unified=0"], {
+  const diffText = execFileSync("git", ["-c", "core.quotePath=false", "log", `-n`, String(n), "-p", "--no-color", "--unified=0"], {
     cwd: root,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
@@ -328,17 +338,19 @@ export function scanHistory(root = process.cwd(), { limit = 20 } = {}) {
   let commit = "";
   let file = "";
   let lineNum = 0;
+  let inHeader = false;
   let findings = [];
 
   for (const rawLine of diffText.split(/\r?\n/)) {
     const cm = rawLine.match(/^commit ([0-9a-f]{7,40})/);
-    if (cm) { commit = cm[1].slice(0, 7); file = ""; continue; }
-    if (rawLine.startsWith("+++ b/")) { file = rawLine.slice(6); continue; }
-    if (rawLine.startsWith("+++ /dev/null")) { file = ""; continue; }
+    if (cm) { commit = cm[1].slice(0, 7); file = ""; inHeader = false; continue; }
+    if (rawLine.startsWith("diff --git ")) { inHeader = true; file = ""; continue; }
+    if (inHeader && rawLine.startsWith("+++ b/")) { file = rawLine.slice(6); continue; }
+    if (inHeader && rawLine.startsWith("+++ /dev/null")) { file = ""; continue; }
     const hm = rawLine.match(/^@@ .* \+(\d+)/);
-    if (hm) { lineNum = Number(hm[1]); continue; }
-    if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
-      if (file && isScannableFile(basename(file))) {
+    if (hm) { lineNum = Number(hm[1]); inHeader = false; continue; }
+    if (!inHeader && rawLine.startsWith("+")) {
+      if (file && isScannableFile(basename(file)) && !isExcludedRelPath(file, gitignorePatterns)) {
         const text = rawLine.slice(1);
         const label = commit ? `${file}@${commit}` : file;
         const hits = [
@@ -355,7 +367,7 @@ export function scanHistory(root = process.cwd(), { limit = 20 } = {}) {
   const blocked = findings.filter((f) => f.action === "block");
   const warnings = findings.filter((f) => f.action === "warn");
 
-  const report = {
+  return {
     startedAt,
     finishedAt: new Date().toISOString(),
     root,
@@ -363,8 +375,6 @@ export function scanHistory(root = process.cwd(), { limit = 20 } = {}) {
     counts: { total: findings.length, blocked: blocked.length, warnings: warnings.length },
     findings,
   };
-  writeLog(root, config, report);
-  return report;
 }
 
 export function writeLog(root, config, report) {

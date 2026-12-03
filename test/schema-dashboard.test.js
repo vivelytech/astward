@@ -155,6 +155,20 @@ describe("dashboard server security & HTTP MCP proxy", () => {
       });
       assert.equal(ignRes.status, 200);
 
+      const protoRes = await fetch(`http://127.0.0.1:${dashPort}/api/ignore?token=${token}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "disable-rule", rule: "__proto__" }),
+      });
+      assert.equal(protoRes.status, 400);
+
+      const csrfRes = await fetch(`http://127.0.0.1:${dashPort}/mcp/remote`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Origin": "https://evil.example" },
+        body: "{}",
+      });
+      assert.equal(csrfRes.status, 403);
+
       const sarifRes = await fetch(`http://127.0.0.1:${dashPort}/api/export?format=sarif&token=${token}`);
       assert.equal(sarifRes.status, 200);
       const sarifJson = await sarifRes.json();

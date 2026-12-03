@@ -5,7 +5,7 @@
 // generate-ci, setup, enable, disable, alias, install-hooks, uninstall) remain as aliases.
 
 import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync, rmSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, isAbsolute } from "node:path";
 import { connect } from "node:net";
 import { fileURLToPath } from "node:url";
 import { execFileSync, execSync } from "node:child_process";
@@ -79,7 +79,7 @@ function printReport(report) {
   console.log("");
 }
 
-function installGitHook(root, { confirmAppend = false } = {}) {
+async function installGitHook(root, { confirmAppend = false } = {}) {
   const gitHooks = join(root, ".git", "hooks");
   if (!existsSync(gitHooks)) return false;
   const hookPath = join(gitHooks, "pre-commit");
@@ -91,15 +91,24 @@ function installGitHook(root, { confirmAppend = false } = {}) {
       console.log(c.green("  ✓ Astward pre-commit hook already installed."));
       return true;
     }
+    let doAppend = true;
     if (confirmAppend) {
       console.log(c.yellow("\n  An existing pre-commit hook was found (probably from husky or lint-staged)."));
       console.log(c.dim("  Astward will add its check to the end of it. Preview:\n"));
       console.log(c.dim("  ─────────────────────────────────────────────"));
       for (const line of astwardBlock.trim().split("\n")) console.log(c.dim("  " + line));
       console.log(c.dim("  ─────────────────────────────────────────────\n"));
+      if (process.stdin.isTTY) {
+        const ans = (await promptLine(c.dim("  Append to existing hook? (Y/n) "))).toLowerCase();
+        doAppend = ans === "" || ans === "y" || ans === "yes";
+      }
     }
-    writeFileSync(hookPath, existing.endsWith("\n") ? existing + astwardBlock : existing + "\n" + astwardBlock);
-    console.log(c.green("  ✓ Appended Astward check to existing pre-commit hook."));
+    if (doAppend) {
+      writeFileSync(hookPath, existing.endsWith("\n") ? existing + astwardBlock : existing + "\n" + astwardBlock);
+      console.log(c.green("  ✓ Appended Astward check to existing pre-commit hook."));
+    } else {
+      console.log(c.dim("  No changes made to the existing hook.\n"));
+    }
   } else {
     writeFileSync(hookPath, `#!/bin/sh${astwardBlock}`);
     chmodSync(hookPath, 0o755);
@@ -334,18 +343,24 @@ async function runCiCmd(root, restArgs) {
     process.exit(1);
   }
 
-  if (process.stdin.isTTY && !ciFlags.length) {
+  if (process.stdin.isTTY) {
     console.log(c.bold(`\n  Setting up Astward for ${PLATFORM_NAMES[platform]}\n`));
-    const a = await promptLine("  1. Pipeline mode — (1) CI gate only, (2) CI + CD [1]: ");
-    ciOpts.cdMode = a === "2";
-    if (ciOpts.cdMode) {
-      ciOpts.deployCommand = await promptLine("  2. Deploy command (blank for placeholder): ");
-      const dAns = (await promptLine("  3. Build Docker image + Trivy scan? (y/N): ")).toLowerCase();
-      ciOpts.useDocker = dAns === "y" || dAns === "yes";
-      if (ciOpts.useDocker) ciOpts.imageName = (await promptLine("  4. Docker image name [myapp]: ")) || "myapp";
+    if (!ciOpts.cdMode) {
+      const a = await promptLine("  1. Pipeline mode — (1) CI gate only, (2) CI + CD [1]: ");
+      ciOpts.cdMode = a === "2";
     }
-    const sAns = (await promptLine("  Fail CI on warnings too (--strict)? (y/N): ")).toLowerCase();
-    ciOpts.strict = sAns === "y" || sAns === "yes";
+    if (ciOpts.cdMode) {
+      if (!ciOpts.deployCommand) ciOpts.deployCommand = await promptLine("  2. Deploy command (blank for placeholder): ");
+      if (!ciOpts.useDocker) {
+        const dAns = (await promptLine("  3. Build Docker image + Trivy scan? (y/N): ")).toLowerCase();
+        ciOpts.useDocker = dAns === "y" || dAns === "yes";
+      }
+      if (ciOpts.useDocker && !ciOpts.imageName) ciOpts.imageName = (await promptLine("  4. Docker image name [myapp]: ")) || "myapp";
+    }
+    if (!ciOpts.strict) {
+      const sAns = (await promptLine("  Fail CI on warnings too (--strict)? (y/N): ")).toLowerCase();
+      ciOpts.strict = sAns === "y" || sAns === "yes";
+    }
   }
 
   const tpl = getTemplate(platform, ciOpts);
@@ -364,13 +379,15 @@ async function runCiCmd(root, restArgs) {
     } else {
       console.log(c.dim("\n  Not written.\n"));
     }
-  } else {
+  } else if (!alreadyExists || getFlag("force")) {
     const written = writeTemplate(root, platform, ciOpts);
     console.log(c.green(`  ✓ Written to ${written}\n`));
+  } else {
+    console.log(c.dim(`  ${tpl.outputFile} already exists (pass --force to overwrite).\n`));
   }
 }
 
-async function runScanCmd(root, restArgs) {
+async function runScanCmd(root, restArgs, { hookMode = false } = {}) {
   const flags = restArgs.filter((a) => a.startsWith("--"));
   const posArgs = restArgs.filter((a) => !a.startsWith("--") && !a.startsWith("-"));
 
@@ -425,7 +442,7 @@ async function runScanCmd(root, restArgs) {
       report = scanProject(root);
     }
   } else {
-    let explicitFiles = posArgs.length ? posArgs.map((p) => (p.startsWith("/") ? p : join(root, p))) : null;
+    let explicitFiles = posArgs.length ? posArgs.map((p) => (isAbsolute(p) ? p : join(root, p))) : null;
     if (diffMode && !explicitFiles) {
       try {
         let diffOutput = "";
@@ -511,15 +528,17 @@ async function runScanCmd(root, restArgs) {
     }
   }
 
-  alertOnReport(loadConfig(root), report, "scan");
-  try {
-    const w = writeAgentWarning(root, report.findings);
-    if (!ciMode && !sarifMode && w.count > 0) {
-      console.log(c.yellow(`  ⚠ Wrote ASTWARD-SECRETS.md — warns AI agents away from ${w.count} secret(s).`));
-    }
-  } catch {}
+  if (!hookMode) {
+    alertOnReport(loadConfig(root), report, "scan");
+    try {
+      const w = writeAgentWarning(root, report.findings);
+      if (!ciMode && !sarifMode && w.count > 0) {
+        console.log(c.yellow(`  ⚠ Wrote ASTWARD-SECRETS.md — warns AI agents away from ${w.count} secret(s).`));
+      }
+    } catch {}
+  }
 
-  if (!stagedMode && !historyFlag && isTTY && process.stdin.isTTY && report.counts.total > 0) {
+  if (!hookMode && !stagedMode && !historyFlag && isTTY && process.stdin.isTTY && report.counts.total > 0) {
     const secretFindings = report.findings.filter((f) => f.scanner === "secrets");
     if (secretFindings.length > 0) {
       const q = quarantineSecrets(root, report.findings, { apply: false });
@@ -582,7 +601,7 @@ switch (cmd) {
         console.log(c.yellow("  No .git/hooks found. Run inside a git repo."));
         process.exit(1);
       }
-      installGitHook(root, { confirmAppend: true });
+      await installGitHook(root, { confirmAppend: true });
       break;
     }
     const cfgPath = join(root, ".astwardrc.json");
@@ -605,7 +624,7 @@ switch (cmd) {
       break;
     }
     const onboardResult = await runOnboarding(root);
-    if (onboardResult?.wantsHooks) installGitHook(root);
+    if (onboardResult?.wantsHooks) await installGitHook(root);
     if (onboardResult?.wantsStart) {
       const mode = onboardResult?.cfg?.runMode || "background";
       console.log("");
@@ -683,8 +702,10 @@ switch (cmd) {
 
   // ── 3. scan (aliases: hook, quarantine, test-rules, export) ───────────────
   case "scan":
-  case "hook":
     await runScanCmd(root, args.slice(1));
+    break;
+  case "hook":
+    await runScanCmd(root, args.slice(1), { hookMode: true });
     break;
   case "quarantine":
     await runQuarantineCmd(root, args.slice(1));
@@ -700,41 +721,48 @@ switch (cmd) {
   case "shield":
   case "proxy": {
     const rest = args.slice(1);
-    const explicit = cmd === "proxy" || rest.includes("--explicit");
-    const modeIdx = rest.indexOf("--mode");
-    const modeArg = modeIdx >= 0 ? rest[modeIdx + 1] : undefined;
-    const cleanRest = rest.filter((a, i) => a !== "--explicit" && i !== modeIdx && (modeIdx < 0 || i !== modeIdx + 1));
+    const dashIdx = rest.indexOf("--");
+    const preDash = dashIdx === -1 ? rest : rest.slice(0, dashIdx);
+    const postDash = dashIdx === -1 ? [] : rest.slice(dashIdx + 1);
+
+    let explicit = cmd === "proxy";
+    let modeArg;
+    const cleanPre = [];
+    for (let i = 0; i < preDash.length; i++) {
+      const a = preDash[i];
+      if (a === "--explicit") { explicit = true; continue; }
+      if (a === "--mode" && i + 1 < preDash.length) { modeArg = preDash[++i]; continue; }
+      if (a.startsWith("--mode=")) { modeArg = a.slice(7); continue; }
+      cleanPre.push(a);
+    }
 
     if (explicit) {
       if (cmd === "proxy" && !isEnabled(loadConfig(root), "proxy")) {
         console.log("  Proxy is disabled. Enable it: astward config enable proxy");
         process.exit(0);
       }
-      const port = cleanRest[0] ? parsePort(cleanRest[0]) : undefined;
-      const upstream = cleanRest[1] || undefined;
+      const port = cleanPre[0] ? parsePort(cleanPre[0]) : undefined;
+      const upstream = cleanPre[1] || undefined;
       startProxy(root, { port, upstream, mode: modeArg });
       break;
     }
 
     let proxyPort;
     let command = [];
-    if (cleanRest.length > 0) {
-      const dashIdx = cleanRest.indexOf("--");
-      if (dashIdx !== -1) {
-        if (dashIdx > 0) {
-          const p = Number(cleanRest[0]);
-          if (!isNaN(p) && p >= 1 && p <= 65535) proxyPort = p;
-          else command = cleanRest.slice(0, dashIdx);
-        }
-        command = command.length ? command : cleanRest.slice(dashIdx + 1);
+    if (dashIdx !== -1) {
+      if (cleanPre.length > 0) {
+        const p = Number(cleanPre[0]);
+        if (!isNaN(p) && p >= 1 && p <= 65535) proxyPort = p;
+        else command = cleanPre;
+      }
+      command = command.length ? command : postDash;
+    } else if (cleanPre.length > 0) {
+      const p = Number(cleanPre[0]);
+      if (!isNaN(p) && p >= 1 && p <= 65535) {
+        proxyPort = p;
+        command = cleanPre.slice(1);
       } else {
-        const p = Number(cleanRest[0]);
-        if (!isNaN(p) && p >= 1 && p <= 65535) {
-          proxyPort = p;
-          command = cleanRest.slice(1);
-        } else {
-          command = cleanRest;
-        }
+        command = cleanPre;
       }
     }
     if (proxyPort !== undefined) parsePort(proxyPort);

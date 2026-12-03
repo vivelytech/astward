@@ -554,7 +554,8 @@ document.addEventListener("keydown",(e)=>{
 
 function renderAll(){
   renderPosture();renderStats();renderTrend();renderSeverity();renderTop();
-  renderTriage();renderLive();renderScans();renderProxy();renderMcp();
+  if(document.activeElement?.id!=="searchBox")renderTriage();
+  renderLive();renderScans();renderProxy();renderMcp();
 }
 async function load(){
   try{const r=await fetch("/api/data"+tok());if(r.ok)DATA=await r.json();}catch{}

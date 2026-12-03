@@ -13,7 +13,7 @@
 // A dry-run is always returned so callers can show diffs and ask the user first.
 
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync } from "node:fs";
-import { join, dirname, basename, extname } from "node:path";
+import { join, dirname, basename, extname, resolve, sep } from "node:path";
 
 // ── 1. Agent-readable warning ────────────────────────────────────────────────
 // Agents like Claude Code read project files. A clear warning file in the repo
@@ -111,7 +111,7 @@ export function writeAgentWarning(root, findings) {
 // `public`/`private`/`readonly` class fields) are recognized, not just bare
 // `NAME = value` assignments.
 const ASSIGNMENT_RE =
-  /^(\s*)((?:export\s+)?(?:const|let|var)\s+|(?:public|private|protected|readonly)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*([=:])\s*(["'])((?:\\.|(?!\5).){6,})\5(\s*(?:[;,]\s*)?(?:\/\/.*|#.*)?)$/;
+  /^(\s*)((?:export\s+)?(?:const|let|var)\s+|(?:public|private|protected|readonly)\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*([=:])\s*(["'])((?:\\.|(?!\5)[^\\]){6,})\5(\s*(?:[;,]\s*)?(?:\/\/.*|#.*)?)$/;
 
 const JS_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
 const PY_EXTS = new Set([".py", ".pyw"]);
@@ -169,7 +169,12 @@ export function quarantineSecrets(root, findings, { apply = false } = {}) {
       continue;
     }
 
-    const abs = join(root, relFile);
+    const rootAbs = resolve(root);
+    const abs = resolve(rootAbs, relFile);
+    if (abs !== rootAbs && !abs.startsWith(rootAbs + sep)) {
+      for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "path outside project root" });
+      continue;
+    }
     if (!existsSync(abs)) {
       for (const f of fs) skipped.push({ file: relFile, line: f.line, severity: f.severity, reason: "file no longer exists" });
       continue;

@@ -31,9 +31,9 @@ export function redactSecrets(text, customRules = []) {
     .replace(/AccountKey=[A-Za-z0-9+/=]{40,}/g, "AccountKey=[REDACTED]")
     .replace(/(postgresql|mysql|mongodb|redis):\/\/[^@\s"']+@/g, "$1://[REDACTED]@")
     // Query-string / key=value secrets: keep parameter name, redact value
-    .replace(/\b(password|passwd|secret|api_key|apikey|access_token|auth_token|token)=([^\s&"']{8,})/gi, "$1=[REDACTED]")
+    .replace(/\b(password|passwd|secret|api_key|apikey|access_token|auth_token|token|aws_secret_access_key)=([^\s&"']{8,})/gi, "$1=[REDACTED]")
     // Quoted credential assignments (JS/JSON/YAML-like text)
-    .replace(/((?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["'])([^"']{8,})(["'])/gi, "$1[REDACTED]$3")
+    .replace(/((?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|token|bearer|aws_secret_access_key)["']?\s*[:=]\s*)(["'])((?:\\.|(?!\2)[^\\]){8,})\2/gi, "$1$2[REDACTED]$2")
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED_JWT]")
     .replace(/-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----[\s\S]*?-----END .+?PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]");
 

@@ -70,7 +70,7 @@ function isPlaceholderValue(matched) {
   return PLACEHOLDER_RE.test(val);
 }
 
-const HIGH_ENTROPY_ASSIGN_RE = /\b[A-Za-z_][A-Za-z0-9_]{2,}\s*[=:]\s*['"]([A-Za-z0-9+/=_-]{24,})['"]/;
+const HIGH_ENTROPY_ASSIGN_RE = /\b[A-Za-z_][A-Za-z0-9_]{2,}\s*[=:]\s*['"]([A-Za-z0-9+/=_-]{24,})['"]/g;
 
 // Extract the actual matched secret value from a line, for allow-list comparison.
 // Falls back to the full line if extraction fails.
@@ -190,30 +190,34 @@ export function scanText(content, filename = "<input>", customRules = [], opts =
         const m = line.match(/\bastward:ignore\s+([a-z0-9][a-z0-9_-]*)/i);
         if (!m || m[1] === entropyRule.rule) return;
       }
-      const m = line.match(HIGH_ENTROPY_ASSIGN_RE);
-      if (!m) return;
-      const val = m[1];
-      // Skip paths/URLs/UUIDs/repeated chars and lines already caught by a higher-confidence rule
-      if (val.includes("/") && !val.includes("+") && !val.includes("=")) return;
-      if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(val)) return;
-      if (isAllowed(val, allowList) || isPlaceholderValue(val)) return;
-      if (shannonEntropy(val) < 3.8) return;
-      if (findings.some((f) => f.line === i + 1 && f.confidence >= 0.7)) return;
+      HIGH_ENTROPY_ASSIGN_RE.lastIndex = 0;
+      let m;
+      while ((m = HIGH_ENTROPY_ASSIGN_RE.exec(line)) !== null) {
+        const val = m[1];
+        // Skip paths/URLs/UUIDs/hex digests and lines already caught by a higher-confidence rule
+        if (val.includes("/") && !val.includes("+") && !val.includes("=")) continue;
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(val)) continue;
+        if (/^[0-9a-f]{24,}$/i.test(val)) continue;
+        if (isAllowed(val, allowList) || isPlaceholderValue(val)) continue;
+        if (shannonEntropy(val) < 3.8) continue;
+        if (findings.some((f) => f.line === i + 1 && f.confidence >= 0.7)) break;
 
-      const confidence = TEST_FILE_RE.test(filename) ? Math.min(entropyRule.confidence, 0.25) : entropyRule.confidence;
-      if (confidence < minConfidence) return;
+        const confidence = TEST_FILE_RE.test(filename) ? Math.min(entropyRule.confidence, 0.25) : entropyRule.confidence;
+        if (confidence < minConfidence) continue;
 
-      findings.push({
-        scanner: "secrets",
-        rule: entropyRule.rule,
-        description: entropyRule.desc,
-        file: filename,
-        line: i + 1,
-        snippet: redact(line.trim()),
-        severity: entropyRule.severity,
-        confidence,
-        fix: entropyRule.fix,
-      });
+        findings.push({
+          scanner: "secrets",
+          rule: entropyRule.rule,
+          description: entropyRule.desc,
+          file: filename,
+          line: i + 1,
+          snippet: redact(line.trim()),
+          severity: entropyRule.severity,
+          confidence,
+          fix: entropyRule.fix,
+        });
+        break;
+      }
     });
   }
 

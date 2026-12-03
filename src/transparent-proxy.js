@@ -87,6 +87,7 @@ export function startTransparentProxy(root = process.cwd(), opts = {}) {
         targetHost = clientReq.headers.host?.split(":")[0] || "unknown";
       }
 
+      let targetProtocol;
       // If client sent a relative URL directly to this proxy (e.g. BASE_URL=http://localhost:8788),
       // auto-route to the detected LLM provider rather than looping to localhost:80.
       const providerHint = detectProvider(clientReq, targetHost);
@@ -94,6 +95,7 @@ export function startTransparentProxy(root = process.cwd(), opts = {}) {
       if (isDirectLocal && providerHint.name !== "fallback") {
         targetHost = providerHint.host;
         targetPort = providerHint.port;
+        targetProtocol = providerHint.protocol;
       }
 
       const isLLM = isLLMHost(targetHost) || (isDirectLocal && providerHint.name !== "fallback");
@@ -132,7 +134,7 @@ export function startTransparentProxy(root = process.cwd(), opts = {}) {
         }
       }
 
-      const isTargetHttps = clientReq.url.startsWith("https://") || isLLM;
+      const isTargetHttps = targetProtocol ? targetProtocol === "https:" : (clientReq.url.startsWith("https://") || isLLM);
       const fwdModule = isTargetHttps ? httpsRequest : httpRequest;
 
       let fwdPath = clientReq.url;

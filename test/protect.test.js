@@ -64,6 +64,10 @@ describe("quarantineSecrets", () => {
     const q2 = quarantineSecrets(root, f2, { apply: false });
     assert.equal(q2.changes.length, 0);
     assert.ok(q2.skipped.length >= 1);
+
+    const traversal = quarantineSecrets(root, [{ scanner: "secrets", file: "../../outside.js", line: 1, severity: "critical" }], { apply: false });
+    assert.equal(traversal.changes.length, 0);
+    assert.equal(traversal.skipped[0].reason, "path outside project root");
     rmSync(root, { recursive: true, force: true });
   });
 });

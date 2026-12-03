@@ -108,7 +108,7 @@ function safeDeploy(deployCommand) {
 }
 
 function jenkinsSingleQuote(s) {
-  return s.replace(/'/g, "'\\''");
+  return s.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
 // ── GitHub Actions ─────────────────────────────────────────────────────────

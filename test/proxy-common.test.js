@@ -21,6 +21,13 @@ describe("redactSecrets", () => {
     assert.ok(!out.includes("abcd_efgh"));
     assert.ok(!out.includes("ACME-KEY-1234567890123456"));
   });
+
+  it("redacts JSON token/bearer assignments cleanly without corrupting quotes", () => {
+    const payload = JSON.stringify({ token: "my-super-secret-jwt-value", note: 'escaped "quote" ok' });
+    const out = redactSecrets(payload);
+    assert.ok(!out.includes("my-super-secret-jwt-value"));
+    assert.doesNotThrow(() => JSON.parse(out));
+  });
 });
 
 describe("decodeBody & inspectInbound", () => {

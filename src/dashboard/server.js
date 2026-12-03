@@ -9,7 +9,7 @@
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { execFileSync } from "node:child_process";
 import { loadConfig, DEFAULT_CONFIG, ensureDashboardToken } from "../config.js";
 import { atomicWriteJSON } from "../lockstore.js";
@@ -17,6 +17,7 @@ import { validateConfig } from "../schema.js";
 import { scanProject } from "../engine.js";
 import { quarantineSecrets, formatQuarantineDiff, writeAgentWarning } from "../protect.js";
 import { alertOnReport, sendTestWebhook } from "../alerts.js";
+import { decodeBody } from "../proxy-common.js";
 import { isBgAlive } from "../runner.js";
 import { discoverMcpServers, flattenServers } from "../mcp/discover.js";
 import { guardedList } from "../mcp/rewrite.js";
@@ -182,10 +183,21 @@ async function handleMcpProxy(root, req, res, parsedUrl) {
 
   const headers = { ...req.headers, host: target.host };
   delete headers["content-length"];
+  delete headers["transfer-encoding"];
   const isHttps = target.protocol === "https:";
   const reqFn = isHttps ? httpsRequest : httpRequest;
+
+  const normExtra = extraPath ? posix.normalize(extraPath) : "";
+  if (normExtra.split("/").includes("..")) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "invalid_mcp_path" }));
+    return;
+  }
   const basePath = target.pathname === "/" ? "" : target.pathname.replace(/\/$/, "");
-  const fwdPath = (basePath + extraPath || "/") + (parsedUrl.search || target.search || "");
+  const mergedParams = new URLSearchParams(target.search);
+  for (const [k, v] of parsedUrl.searchParams.entries()) mergedParams.set(k, v);
+  const qs = mergedParams.toString();
+  const fwdPath = (basePath + normExtra || "/") + (qs ? `?${qs}` : "");
 
   const fwd = reqFn(
     {
@@ -194,6 +206,7 @@ async function handleMcpProxy(root, req, res, parsedUrl) {
       method: req.method,
       path: fwdPath,
       headers,
+      timeout: 30000,
     },
     (upRes) => {
       const isStream = String(upRes.headers["content-type"] || "").includes("text/event-stream");
@@ -203,11 +216,27 @@ async function handleMcpProxy(root, req, res, parsedUrl) {
         return;
       }
       const upChunks = [];
-      upRes.on("data", (d) => upChunks.push(d));
+      let upBytes = 0;
+      let tooBig = false;
+      upRes.on("data", (d) => {
+        upBytes += d.length;
+        if (upBytes > 10 * 1024 * 1024) {
+          tooBig = true;
+          upRes.destroy();
+          if (!res.headersSent) {
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "mcp_response_too_large" }));
+          }
+          return;
+        }
+        upChunks.push(d);
+      });
       upRes.on("end", () => {
+        if (tooBig) return;
         const buf = Buffer.concat(upChunks);
         try {
-          const msg = JSON.parse(buf.toString("utf8"));
+          const text = decodeBody(buf, upRes.headers["content-encoding"]);
+          const msg = JSON.parse(text);
           const verdict = inspectInbound(msg, policy);
           if (verdict.action === "flag") {
             logAudit(root, { server: serverName, dir: "inbound", action: "flag", reason: verdict.reason });
@@ -257,6 +286,16 @@ export function startDashboard(root = process.cwd(), portOverride) {
     }
 
     const urlPath = parsedUrl.pathname;
+
+    // CSRF guard: block cross-origin browser POSTs from external websites
+    if (req.method !== "GET" && req.method !== "HEAD" && req.headers.origin) {
+      const allowedOrigins = new Set([`http://localhost:${port}`, `http://127.0.0.1:${port}`]);
+      if (!allowedOrigins.has(req.headers.origin)) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("Forbidden cross-origin request");
+        return;
+      }
+    }
 
     // HTTP MCP Guard route (bound to 127.0.0.1; forwards only to guarded servers in mcp-guard.json)
     if (urlPath.startsWith("/mcp/")) {
@@ -335,6 +374,10 @@ export function startDashboard(root = process.cwd(), portOverride) {
         const body = JSON.parse(raw.toString("utf8") || "{}");
         const cur = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : JSON.parse(JSON.stringify(DEFAULT_CONFIG));
         if (body.type === "disable-rule" && body.rule) {
+          if (body.rule === "__proto__" || body.rule === "constructor" || body.rule === "prototype") {
+            sendJson(res, 400, { ok: false, error: "invalid rule name" });
+            return;
+          }
           cur.ruleOverrides = cur.ruleOverrides || {};
           cur.ruleOverrides[body.rule] = { ...(cur.ruleOverrides[body.rule] || {}), enabled: false };
         } else if (body.rule || body.file) {

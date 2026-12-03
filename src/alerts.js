@@ -28,10 +28,13 @@ export function sendAlert(config, { summary, details }) {
   if (!a || !a.webhook) return;
   let url;
   try { url = new URL(a.webhook); } catch { return; }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return;
   const body = formatPayload(a.webhook, summary, details);
-  const req = httpsRequest(
+  const reqFn = url.protocol === "http:" ? httpRequest : httpsRequest;
+  const req = reqFn(
     {
       hostname: url.hostname,
+      port: url.port ? Number(url.port) : (url.protocol === "http:" ? 80 : 443),
       path: url.pathname + url.search,
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
@@ -53,6 +56,10 @@ export function sendTestWebhook(webhookUrl) {
     }
     if (url.protocol !== "https:" && url.protocol !== "http:") {
       resolve({ ok: false, error: "Webhook must use http:// or https://" });
+      return;
+    }
+    if (url.hostname === "169.254.169.254" || url.hostname === "metadata.google.internal") {
+      resolve({ ok: false, error: "Blocked metadata host" });
       return;
     }
     const body = formatPayload(webhookUrl, "test alert", "• Webhook connection verified from Astward dashboard.");
